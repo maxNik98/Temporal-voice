@@ -15,10 +15,6 @@ import pytest_asyncio
 from state import StateStore
 
 
-# Configure pytest-asyncio
-pytest_asyncio.plugin.AutoSubPlugin
-
-
 @pytest.fixture
 def temp_state_file() -> Generator[Path, None, None]:
     """Create a temporary state file for testing."""

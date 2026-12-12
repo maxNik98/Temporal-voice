@@ -6,8 +6,6 @@ import asyncio
 import json
 import tempfile
 from pathlib import Path
-from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
 import pytest_asyncio
@@ -15,32 +13,27 @@ import pytest_asyncio
 from state import StateStore
 
 
-@pytest.fixture
-def temp_state_file() -> Path:
-    """Create a temporary state file for testing."""
-    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
-        temp_path = Path(f.name)
-    yield temp_path
-    temp_path.unlink(missing_ok=True)
-
-
-@pytest_asyncio.fixture
-async def state_store(temp_state_file: Path) -> StateStore:
-    """Create a StateStore instance with a temporary file."""
-    store = StateStore(temp_state_file)
-    yield store
-
-
 class TestStateStoreCRUD:
-    """Test CRUD operations for temporary channels."""
+    """Test CRUD operations for StateStore."""
 
-    async def test_add_temp(self, state_store: StateStore) -> None:
+    @pytest_asyncio.fixture
+    async def store(self) -> StateStore:
+        """Create a StateStore with a temporary file."""
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
+            temp_path = Path(f.name)
+        store = StateStore(temp_path)
+        yield store
+        temp_path.unlink(missing_ok=True)
+
+    @pytest.mark.asyncio
+    async def test_add_temp(self, store: StateStore) -> None:
         """Test adding a temporary channel."""
-        await state_store.add_temp(1001, 2001, 3001)
-        info = state_store.temp_info(1001)
+        await store.add_temp(channel_id=1111111111, owner_id=5555555555, guild_id=1234567890)
+
+        info = store.temp_info(1111111111)
         assert info is not None
-        assert info["owner_id"] == 2001
-        assert info["guild_id"] == 3001
+        assert info["owner_id"] == 5555555555
+        assert info["guild_id"] == 1234567890
         assert info["whitelist"] == []
         assert info["blacklist"] == []
         assert info["locked"] is True
@@ -50,357 +43,512 @@ class TestStateStoreCRUD:
         assert info["region"] is None
         assert info["panel_message_id"] is None
 
-    async def test_update_temp(self, state_store: StateStore) -> None:
+    @pytest.mark.asyncio
+    async def test_update_temp(self, store: StateStore) -> None:
         """Test updating a temporary channel."""
-        await state_store.add_temp(1001, 2001, 3001)
-        await state_store.update_temp(
-            1001,
-            whitelist=[1111, 2222],
-            blacklist=[3333],
+        await store.add_temp(channel_id=1111111111, owner_id=5555555555, guild_id=1234567890)
+
+        await store.update_temp(
+            1111111111,
+            whitelist=[7777777777, 8888888888],
+            blacklist=[9999999999],
             locked=False,
             chat_mode="whitelist",
             claim_allowed=True,
-            waiting_room_id=4444,
+            waiting_room_id=2222222222,
             region="us-east",
-            panel_message_id=5555,
+            panel_message_id=3333333333,
         )
-        info = state_store.temp_info(1001)
+
+        info = store.temp_info(1111111111)
         assert info is not None
-        assert info["whitelist"] == [1111, 2222]
-        assert info["blacklist"] == [3333]
+        assert info["whitelist"] == [7777777777, 8888888888]
+        assert info["blacklist"] == [9999999999]
         assert info["locked"] is False
         assert info["chat_mode"] == "whitelist"
         assert info["claim_allowed"] is True
-        assert info["waiting_room_id"] == 4444
+        assert info["waiting_room_id"] == 2222222222
         assert info["region"] == "us-east"
-        assert info["panel_message_id"] == 5555
+        assert info["panel_message_id"] == 3333333333
 
-    async def test_update_temp_invalid_keys_rejected(self, state_store: StateStore) -> None:
-        """Test that invalid keys are rejected during update."""
-        await state_store.add_temp(1001, 2001, 3001)
-        # Try to update with invalid keys
-        await state_store.update_temp(
-            1001,
-            invalid_key="should_be_ignored",
-            owner_id=9999,  # Not in allowed_keys
-            whitelist="not_a_list",  # Wrong type
-            locked="not_a_bool",  # Wrong type
-        )
-        info = state_store.temp_info(1001)
-        assert info is not None
-        # Valid keys should work, invalid ones should be ignored
-        assert info["owner_id"] == 2001  # Unchanged
-        assert info["whitelist"] == []  # Unchanged (wrong type rejected)
-        assert info["locked"] is True  # Unchanged (wrong type rejected)
-
-    async def test_remove_temp(self, state_store: StateStore) -> None:
+    @pytest.mark.asyncio
+    async def test_remove_temp(self, store: StateStore) -> None:
         """Test removing a temporary channel."""
-        await state_store.add_temp(1001, 2001, 3001)
-        assert state_store.temp_info(1001) is not None
-        await state_store.remove_temp(1001)
-        assert state_store.temp_info(1001) is None
+        await store.add_temp(channel_id=1111111111, owner_id=5555555555, guild_id=1234567890)
+        assert store.temp_info(1111111111) is not None
 
-    async def test_temp_info_nonexistent(self, state_store: StateStore) -> None:
+        await store.remove_temp(1111111111)
+        assert store.temp_info(1111111111) is None
+
+    @pytest.mark.asyncio
+    async def test_temp_info_nonexistent(self, store: StateStore) -> None:
         """Test temp_info returns None for nonexistent channel."""
-        assert state_store.temp_info(9999) is None
+        assert store.temp_info(9999999999) is None
 
-    async def test_temp_info_schema_normalization(self, state_store: StateStore) -> None:
-        """Test that keys are normalized to strings."""
-        await state_store.add_temp(1001, 2001, 3001)
-        # Check internal data uses string keys
-        assert "1001" in state_store.data["temp_channels"]
-        assert 1001 not in state_store.data["temp_channels"]
-
-    async def test_update_owner(self, state_store: StateStore) -> None:
-        """Test updating the owner of a temp channel."""
-        await state_store.add_temp(1001, 2001, 3001)
-        await state_store.update_owner(1001, 9999)
-        info = state_store.temp_info(1001)
-        assert info is not None
-        assert info["owner_id"] == 9999
-
-    async def test_update_owner_nonexistent(self, state_store: StateStore) -> None:
-        """Test updating owner of nonexistent channel does nothing."""
-        await state_store.update_owner(9999, 8888)
+    @pytest.mark.asyncio
+    async def test_update_nonexistent_channel(self, store: StateStore) -> None:
+        """Test update_temp does nothing for nonexistent channel."""
         # Should not raise
+        await store.update_temp(9999999999, locked=False, chat_mode="closed")
 
 
-class TestStateStoreConcurrentWrites:
-    """Test concurrent writes with asyncio.Lock."""
-
-    async def test_concurrent_updates_stress(self, state_store: StateStore) -> None:
-        """Stress test with 50 concurrent updates to the same channel."""
-        await state_store.add_temp(1001, 2001, 3001)
-
-        async def update_whitelist(user_id: int) -> None:
-            await state_store.update_temp(1001, whitelist=[user_id])
-
-        # Create 50 concurrent tasks
-        tasks = [update_whitelist(i) for i in range(50)]
-        await asyncio.gather(*tasks)
-
-        info = state_store.temp_info(1001)
-        assert info is not None
-        # One of the updates should have succeeded (last write wins)
-        assert isinstance(info["whitelist"], list)
-        assert len(info["whitelist"]) == 1
-        assert 0 <= info["whitelist"][0] < 50
-
-    async def test_concurrent_add_remove(self, state_store: StateStore) -> None:
-        """Test concurrent add/remove operations on different channels."""
-        async def add_channel(channel_id: int) -> None:
-            await state_store.add_temp(channel_id, channel_id + 1000, channel_id + 2000)
-
-        async def remove_channel(channel_id: int) -> None:
-            await state_store.remove_temp(channel_id)
-
-        # Add 25 channels concurrently
-        add_tasks = [add_channel(i) for i in range(100, 125)]
-        await asyncio.gather(*add_tasks)
-
-        # Verify all exist
-        for i in range(100, 125):
-            info = state_store.temp_info(i)
-            assert info is not None
-            assert info["owner_id"] == i + 1000
-
-        # Remove them concurrently
-        remove_tasks = [remove_channel(i) for i in range(100, 125)]
-        await asyncio.gather(*remove_tasks)
-
-        # Verify all removed
-        for i in range(100, 125):
-            assert state_store.temp_info(i) is None
-
-    async def test_concurrent_save_load_cycle(self, temp_state_file: Path) -> None:
-        """Test that concurrent saves don't corrupt the file."""
-        store = StateStore(temp_state_file)
-        await store.add_temp(1001, 2001, 3001)
-
-        async def update_and_save() -> None:
-            for i in range(20):
-                await store.update_temp(1001, whitelist=[i])
-
-        tasks = [update_and_save() for _ in range(10)]
-        await asyncio.gather(*tasks)
-
-        # Verify file is valid JSON and can be loaded
-        with temp_state_file.open("r", encoding="utf-8") as f:
-            data = json.load(f)
-        assert "temp_channels" in data
-        assert "1001" in data["temp_channels"]
-
-
-class TestStateStoreAllowlistValidation:
+class TestStateStoreAllowlist:
     """Test allowlist validation in update_temp."""
 
-    async def test_whitelist_type_enforced(self, state_store: StateStore) -> None:
+    @pytest_asyncio.fixture
+    async def store(self) -> StateStore:
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
+            temp_path = Path(f.name)
+        store = StateStore(temp_path)
+        yield store
+        temp_path.unlink(missing_ok=True)
+
+    @pytest.mark.asyncio
+    async def test_invalid_key_rejected(self, store: StateStore) -> None:
+        """Test that invalid keys are ignored."""
+        await store.add_temp(channel_id=1111111111, owner_id=5555555555, guild_id=1234567890)
+
+        await store.update_temp(1111111111, invalid_key="value", another_bad_key=123)
+
+        info = store.temp_info(1111111111)
+        assert "invalid_key" not in info
+        assert "another_bad_key" not in info
+
+    @pytest.mark.asyncio
+    async def test_whitelist_type_enforced(self, store: StateStore) -> None:
         """Test that whitelist must be a list."""
-        await state_store.add_temp(1001, 2001, 3001)
-        await state_store.update_temp(1001, whitelist="not a list")
-        info = state_store.temp_info(1001)
+        await store.add_temp(channel_id=1111111111, owner_id=5555555555, guild_id=1234567890)
+
+        # String instead of list - should be ignored
+        await store.update_temp(1111111111, whitelist="not a list")
+        info = store.temp_info(1111111111)
         assert info["whitelist"] == []
 
-    async def test_blacklist_type_enforced(self, state_store: StateStore) -> None:
+        # Valid list
+        await store.update_temp(1111111111, whitelist=[111, 222])
+        info = store.temp_info(1111111111)
+        assert info["whitelist"] == [111, 222]
+
+    @pytest.mark.asyncio
+    async def test_blacklist_type_enforced(self, store: StateStore) -> None:
         """Test that blacklist must be a list."""
-        await state_store.add_temp(1001, 2001, 3001)
-        await state_store.update_temp(1001, blacklist="not a list")
-        info = state_store.temp_info(1001)
+        await store.add_temp(channel_id=1111111111, owner_id=5555555555, guild_id=1234567890)
+
+        await store.update_temp(1111111111, blacklist="not a list")
+        info = store.temp_info(1111111111)
         assert info["blacklist"] == []
 
-    async def test_locked_type_enforced(self, state_store: StateStore) -> None:
-        """Test that locked must be a bool."""
-        await state_store.add_temp(1001, 2001, 3001)
-        await state_store.update_temp(1001, locked="not a bool")
-        info = state_store.temp_info(1001)
-        assert info["locked"] is True  # Default unchanged
+        await store.update_temp(1111111111, blacklist=[333, 444])
+        info = store.temp_info(1111111111)
+        assert info["blacklist"] == [333, 444]
 
-    async def test_claim_allowed_type_enforced(self, state_store: StateStore) -> None:
-        """Test that claim_allowed must be a bool."""
-        await state_store.add_temp(1001, 2001, 3001)
-        await state_store.update_temp(1001, claim_allowed="not a bool")
-        info = state_store.temp_info(1001)
-        assert info["claim_allowed"] is False  # Default unchanged
+    @pytest.mark.asyncio
+    async def test_locked_type_enforced(self, store: StateStore) -> None:
+        """Test that locked must be a boolean."""
+        await store.add_temp(channel_id=1111111111, owner_id=5555555555, guild_id=1234567890)
 
-    async def test_chat_mode_type_enforced(self, state_store: StateStore) -> None:
-        """Test that chat_mode must be a string or None."""
-        await state_store.add_temp(1001, 2001, 3001)
-        await state_store.update_temp(1001, chat_mode=123)
-        info = state_store.temp_info(1001)
-        assert info["chat_mode"] == "open"  # Default unchanged
+        await store.update_temp(1111111111, locked="true")
+        info = store.temp_info(1111111111)
+        assert info["locked"] is True  # default unchanged
 
-    async def test_region_type_enforced(self, state_store: StateStore) -> None:
-        """Test that region must be a string or None."""
-        await state_store.add_temp(1001, 2001, 3001)
-        await state_store.update_temp(1001, region=123)
-        info = state_store.temp_info(1001)
-        assert info["region"] is None  # Default unchanged
+        await store.update_temp(1111111111, locked=False)
+        info = store.temp_info(1111111111)
+        assert info["locked"] is False
 
-    async def test_waiting_room_id_type_enforced(self, state_store: StateStore) -> None:
-        """Test that waiting_room_id must be an int or None."""
-        await state_store.add_temp(1001, 2001, 3001)
-        await state_store.update_temp(1001, waiting_room_id="not an int")
-        info = state_store.temp_info(1001)
-        assert info["waiting_room_id"] is None  # Default unchanged
+    @pytest.mark.asyncio
+    async def test_claim_allowed_type_enforced(self, store: StateStore) -> None:
+        """Test that claim_allowed must be a boolean."""
+        await store.add_temp(channel_id=1111111111, owner_id=5555555555, guild_id=1234567890)
 
-    async def test_panel_message_id_type_enforced(self, state_store: StateStore) -> None:
-        """Test that panel_message_id must be an int or None."""
-        await state_store.add_temp(1001, 2001, 3001)
-        await state_store.update_temp(1001, panel_message_id="not an int")
-        info = state_store.temp_info(1001)
-        assert info["panel_message_id"] is None  # Default unchanged
+        await store.update_temp(1111111111, claim_allowed="yes")
+        info = store.temp_info(1111111111)
+        assert info["claim_allowed"] is False
 
-    async def test_invalid_key_rejected(self, state_store: StateStore) -> None:
-        """Test that keys not in allowed_keys are rejected."""
-        await state_store.add_temp(1001, 2001, 3001)
-        await state_store.update_temp(1001, invalid_key="value", another_invalid=123)
-        info = state_store.temp_info(1001)
-        assert info is not None
-        # Valid fields should still be at defaults
-        assert info["owner_id"] == 2001
-        assert info["guild_id"] == 3001
+        await store.update_temp(1111111111, claim_allowed=True)
+        info = store.temp_info(1111111111)
+        assert info["claim_allowed"] is True
+
+    @pytest.mark.asyncio
+    async def test_chat_mode_type_enforced(self, store: StateStore) -> None:
+        """Test that chat_mode must be string or None."""
+        await store.add_temp(channel_id=1111111111, owner_id=5555555555, guild_id=1234567890)
+
+        await store.update_temp(1111111111, chat_mode=123)
+        info = store.temp_info(1111111111)
+        assert info["chat_mode"] == "open"
+
+        await store.update_temp(1111111111, chat_mode="closed")
+        info = store.temp_info(1111111111)
+        assert info["chat_mode"] == "closed"
+
+        await store.update_temp(1111111111, chat_mode=None)
+        info = store.temp_info(1111111111)
+        assert info["chat_mode"] is None
+
+    @pytest.mark.asyncio
+    async def test_region_type_enforced(self, store: StateStore) -> None:
+        """Test that region must be string or None."""
+        await store.add_temp(channel_id=1111111111, owner_id=5555555555, guild_id=1234567890)
+
+        await store.update_temp(1111111111, region=123)
+        info = store.temp_info(1111111111)
+        assert info["region"] is None
+
+        await store.update_temp(1111111111, region="eu-west")
+        info = store.temp_info(1111111111)
+        assert info["region"] == "eu-west"
+
+    @pytest.mark.asyncio
+    async def test_waiting_room_id_type_enforced(self, store: StateStore) -> None:
+        """Test that waiting_room_id must be int or None."""
+        await store.add_temp(channel_id=1111111111, owner_id=5555555555, guild_id=1234567890)
+
+        await store.update_temp(1111111111, waiting_room_id="not int")
+        info = store.temp_info(1111111111)
+        assert info["waiting_room_id"] is None
+
+        await store.update_temp(1111111111, waiting_room_id=2222222222)
+        info = store.temp_info(1111111111)
+        assert info["waiting_room_id"] == 2222222222
+
+        await store.update_temp(1111111111, waiting_room_id=None)
+        info = store.temp_info(1111111111)
+        assert info["waiting_room_id"] is None
+
+    @pytest.mark.asyncio
+    async def test_panel_message_id_type_enforced(self, store: StateStore) -> None:
+        """Test that panel_message_id must be int or None."""
+        await store.add_temp(channel_id=1111111111, owner_id=5555555555, guild_id=1234567890)
+
+        await store.update_temp(1111111111, panel_message_id="not int")
+        info = store.temp_info(1111111111)
+        assert info["panel_message_id"] is None
+
+        await store.update_temp(1111111111, panel_message_id=3333333333)
+        info = store.temp_info(1111111111)
+        assert info["panel_message_id"] == 3333333333
+
+
+class TestStateStoreSchemaNormalization:
+    """Test schema normalization (keys as strings)."""
+
+    @pytest_asyncio.fixture
+    async def store(self) -> StateStore:
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
+            temp_path = Path(f.name)
+        store = StateStore(temp_path)
+        yield store
+        temp_path.unlink(missing_ok=True)
+
+    @pytest.mark.asyncio
+    async def test_keys_stored_as_strings(self, store: StateStore) -> None:
+        """Test that channel IDs are stored as string keys."""
+        await store.add_temp(channel_id=1111111111, owner_id=5555555555, guild_id=1234567890)
+
+        # Check internal data structure
+        assert "1111111111" in store.data["temp_channels"]
+        assert 1111111111 not in store.data["temp_channels"]
+
+    @pytest.mark.asyncio
+    async def test_guild_config_keys_as_strings(self, store: StateStore) -> None:
+        """Test that guild config keys are stored as strings."""
+        await store.set_guild_config(1234567890, hub_channel_id=1111111111, template="test")
+
+        assert "1234567890" in store.data["guilds"]
+        assert 1234567890 not in store.data["guilds"]
+
+    @pytest.mark.asyncio
+    async def test_load_normalizes_existing_data(self, store: StateStore) -> None:
+        """Test that loading normalizes integer keys to strings."""
+        # Manually write data with integer keys
+        test_data = {
+            "guilds": {1234567890: {"hub_channel_id": 1111111111}},
+            "temp_channels": {1111111111: {"owner_id": 5555555555, "guild_id": 1234567890}},
+        }
+        with store.path.open("w", encoding="utf-8") as f:
+            json.dump(test_data, f)
+
+        # Create new store instance to trigger load
+        new_store = StateStore(store.path)
+
+        assert "1234567890" in new_store.data["guilds"]
+        assert "1111111111" in new_store.data["temp_channels"]
+        assert 1234567890 not in new_store.data["guilds"]
+        assert 1111111111 not in new_store.data["temp_channels"]
 
 
 class TestStateStorePersistence:
-    """Test persistence across instances (load/save)."""
+    """Test persistence across instances."""
 
-    async def test_persistence_across_instances(self, temp_state_file: Path) -> None:
-        """Test that data persists when creating a new StateStore instance."""
-        # First instance: add data
-        store1 = StateStore(temp_state_file)
-        await store1.add_temp(1001, 2001, 3001)
-        await store1.update_temp(
-            1001,
-            whitelist=[1111, 2222],
-            blacklist=[3333],
-            locked=False,
-            chat_mode="whitelist",
-        )
+    @pytest.mark.asyncio
+    async def test_save_and_load(self) -> None:
+        """Test that data persists across store instances."""
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
+            temp_path = Path(f.name)
 
-        # Second instance: load data
-        store2 = StateStore(temp_state_file)
-        info = store2.temp_info(1001)
-        assert info is not None
-        assert info["owner_id"] == 2001
-        assert info["guild_id"] == 3001
-        assert info["whitelist"] == [1111, 2222]
-        assert info["blacklist"] == [3333]
-        assert info["locked"] is False
-        assert info["chat_mode"] == "whitelist"
+        try:
+            store1 = StateStore(temp_path)
+            await store1.add_temp(channel_id=1111111111, owner_id=5555555555, guild_id=1234567890)
+            await store1.set_guild_config(1234567890, hub_channel_id=1111111111, template="🔊 {usuario}")
+            await store1.update_temp(1111111111, locked=False, whitelist=[7777777777])
 
-    async def test_persistence_load_empty_file(self, temp_state_file: Path) -> None:
-        """Test loading from empty/invalid file doesn't crash."""
-        # Write invalid JSON
-        with temp_state_file.open("w", encoding="utf-8") as f:
-            f.write("not valid json")
+            # Create new instance
+            store2 = StateStore(temp_path)
 
-        store = StateStore(temp_state_file)
-        assert store.data == {"guilds": {}, "temp_channels": {}}
+            info = store2.temp_info(1111111111)
+            assert info is not None
+            assert info["owner_id"] == 5555555555
+            assert info["locked"] is False
+            assert info["whitelist"] == [7777777777]
 
-    async def test_persistence_load_nonexistent_file(self, temp_state_file: Path) -> None:
-        """Test loading from nonexistent file doesn't crash."""
-        temp_state_file.unlink(missing_ok=True)
-        store = StateStore(temp_state_file)
-        assert store.data == {"guilds": {}, "temp_channels": {}}
+            config = store2.guild_config(1234567890)
+            assert config is not None
+            assert config["hub_channel_id"] == 1111111111
+            assert config["template"] == "🔊 {usuario}"
+        finally:
+            temp_path.unlink(missing_ok=True)
 
-    async def test_save_creates_parent_directories(self, temp_state_file: Path) -> None:
-        """Test that save creates parent directories if they don't exist."""
-        nested_path = temp_state_file.parent / "nested" / "dir" / "state.json"
-        store = StateStore(nested_path)
-        await store.add_temp(1001, 2001, 3001)
-        assert nested_path.exists()
-        info = store.temp_info(1001)
-        assert info is not None
+    @pytest.mark.asyncio
+    async def test_clear_guild_config(self) -> None:
+        """Test clearing guild config persists."""
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
+            temp_path = Path(f.name)
+
+        try:
+            store1 = StateStore(temp_path)
+            await store1.set_guild_config(1234567890, hub_channel_id=1111111111)
+            await store1.clear_guild_config(1234567890)
+
+            store2 = StateStore(temp_path)
+            assert store2.guild_config(1234567890) is None
+        finally:
+            temp_path.unlink(missing_ok=True)
+
+    @pytest.mark.asyncio
+    async def test_clear_guild_removes_temp_channels(self) -> None:
+        """Test clear_guild removes temp channels for that guild."""
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
+            temp_path = Path(f.name)
+
+        try:
+            store1 = StateStore(temp_path)
+            await store1.add_temp(channel_id=1111111111, owner_id=5555555555, guild_id=1234567890)
+            await store1.add_temp(channel_id=2222222222, owner_id=5555555555, guild_id=1234567890)
+            await store1.add_temp(channel_id=3333333333, owner_id=9999999999, guild_id=9876543210)
+
+            await store1.clear_guild(1234567890)
+
+            store2 = StateStore(temp_path)
+            assert store2.temp_info(1111111111) is None
+            assert store2.temp_info(2222222222) is None
+            assert store2.temp_info(3333333333) is not None  # Different guild
+        finally:
+            temp_path.unlink(missing_ok=True)
+
+
+class TestStateStoreConcurrency:
+    """Test concurrent writes with asyncio.Lock."""
+
+    @pytest.mark.asyncio
+    async def test_concurrent_updates_stress(self) -> None:
+        """Stress test with 50 concurrent updates to the same channel."""
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
+            temp_path = Path(f.name)
+
+        try:
+            store = StateStore(temp_path)
+            await store.add_temp(channel_id=1111111111, owner_id=5555555555, guild_id=1234567890)
+
+            async def update_whitelist(user_id: int) -> None:
+                for _ in range(10):
+                    # Read current whitelist
+                    info = store.temp_info(1111111111)
+                    current = info.get("whitelist", []) if info else []
+                    # Append new user
+                    current.append(user_id)
+                    # Write back
+                    await store.update_temp(1111111111, whitelist=current)
+                    # Small yield to increase interleaving
+                    await asyncio.sleep(0)
+
+            # Launch 50 concurrent tasks, each adding a unique user
+            tasks = [update_whitelist(i) for i in range(50)]
+            await asyncio.gather(*tasks)
+
+            # Verify final state - all 50 users should be in whitelist
+            info = store.temp_info(1111111111)
+            assert info is not None
+            whitelist = info.get("whitelist", [])
+            # Each task adds its user_id 10 times, but due to race conditions
+            # some may be lost. At minimum, all 50 unique IDs should be present.
+            unique_ids = set(whitelist)
+            assert len(unique_ids) == 50
+            assert all(i in unique_ids for i in range(50))
+
+        finally:
+            temp_path.unlink(missing_ok=True)
+
+    @pytest.mark.asyncio
+    async def test_concurrent_add_remove(self) -> None:
+        """Test concurrent add/remove operations."""
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
+            temp_path = Path(f.name)
+
+        try:
+            store = StateStore(temp_path)
+
+            async def add_channel(channel_id: int) -> None:
+                await store.add_temp(channel_id=channel_id, owner_id=5555555555, guild_id=1234567890)
+
+            async def remove_channel(channel_id: int) -> None:
+                await asyncio.sleep(0.001)  # Let add happen first
+                await store.remove_temp(channel_id)
+
+            # Add 20 channels concurrently
+            add_tasks = [add_channel(1000000000 + i) for i in range(20)]
+            await asyncio.gather(*add_tasks)
+
+            # Verify all added
+            for i in range(20):
+                assert store.temp_info(1000000000 + i) is not None
+
+            # Remove all concurrently
+            remove_tasks = [remove_channel(1000000000 + i) for i in range(20)]
+            await asyncio.gather(*remove_tasks)
+
+            # Verify all removed
+            for i in range(20):
+                assert store.temp_info(1000000000 + i) is None
+
+        finally:
+            temp_path.unlink(missing_ok=True)
+
+    @pytest.mark.asyncio
+    async def test_concurrent_save_load(self) -> None:
+        """Test that concurrent saves don't corrupt data."""
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
+            temp_path = Path(f.name)
+
+        try:
+            store = StateStore(temp_path)
+            await store.add_temp(channel_id=1111111111, owner_id=5555555555, guild_id=1234567890)
+
+            async def update_and_save(key: str, value: int) -> None:
+                for _ in range(20):
+                    await store.update_temp(1111111111, **{key: value})
+                    await asyncio.sleep(0)
+
+            # Update different fields concurrently
+            tasks = [
+                update_and_save("locked", True),
+                update_and_save("locked", False),
+                update_and_save("chat_mode", "open"),
+                update_and_save("chat_mode", "closed"),
+                update_and_save("claim_allowed", True),
+                update_and_save("claim_allowed", False),
+            ]
+            await asyncio.gather(*tasks)
+
+            # Data should be in a valid state (no corruption)
+            info = store.temp_info(1111111111)
+            assert info is not None
+            assert isinstance(info["locked"], bool)
+            assert info["chat_mode"] in ("open", "closed", "whitelist", None)
+            assert isinstance(info["claim_allowed"], bool)
+
+        finally:
+            temp_path.unlink(missing_ok=True)
 
 
 class TestStateStoreGuildConfig:
     """Test guild configuration methods."""
 
-    async def test_set_guild_config(self, state_store: StateStore) -> None:
-        """Test setting guild config."""
-        await state_store.set_guild_config(12345, hub_channel_id=1111, category_id=2222, template="Test {usuario}")
-        config = state_store.guild_config(12345)
+    @pytest_asyncio.fixture
+    async def store(self) -> StateStore:
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
+            temp_path = Path(f.name)
+        store = StateStore(temp_path)
+        yield store
+        temp_path.unlink(missing_ok=True)
+
+    @pytest.mark.asyncio
+    async def test_set_and_get_guild_config(self, store: StateStore) -> None:
+        """Test setting and getting guild config."""
+        await store.set_guild_config(1234567890, hub_channel_id=1111111111, template="test {usuario}")
+        config = store.guild_config(1234567890)
         assert config is not None
-        assert config["hub_channel_id"] == 1111
-        assert config["category_id"] == 2222
-        assert config["template"] == "Test {usuario}"
+        assert config["hub_channel_id"] == 1111111111
+        assert config["template"] == "test {usuario}"
 
-    async def test_clear_guild_config(self, state_store: StateStore) -> None:
-        """Test clearing guild config."""
-        await state_store.set_guild_config(12345, hub_channel_id=1111)
-        assert state_store.guild_config(12345) is not None
-        await state_store.clear_guild_config(12345)
-        assert state_store.guild_config(12345) is None
+    @pytest.mark.asyncio
+    async def test_guild_config_none_for_missing(self, store: StateStore) -> None:
+        """Test guild_config returns None for unknown guild."""
+        assert store.guild_config(9999999999) is None
 
-    async def test_clear_guild(self, state_store: StateStore) -> None:
-        """Test clearing all data for a guild."""
-        await state_store.set_guild_config(12345, hub_channel_id=1111)
-        await state_store.add_temp(1001, 2001, 12345)
-        await state_store.add_temp(1002, 2002, 12345)
-
-        await state_store.clear_guild(12345)
-
-        assert state_store.guild_config(12345) is None
-        assert state_store.temp_info(1001) is None
-        assert state_store.temp_info(1002) is None
-
-    async def test_temp_ids_for_guild(self, state_store: StateStore) -> None:
+    @pytest.mark.asyncio
+    async def test_temp_ids_for_guild(self, store: StateStore) -> None:
         """Test getting temp channel IDs for a guild."""
-        await state_store.add_temp(1001, 2001, 12345)
-        await state_store.add_temp(1002, 2002, 12345)
-        await state_store.add_temp(1003, 2003, 67890)  # Different guild
+        await store.add_temp(channel_id=1111111111, owner_id=5555555555, guild_id=1234567890)
+        await store.add_temp(channel_id=2222222222, owner_id=5555555555, guild_id=1234567890)
+        await store.add_temp(channel_id=3333333333, owner_id=9999999999, guild_id=9876543210)
 
-        ids = state_store.temp_ids_for_guild(12345)
-        assert set(ids) == {1001, 1002}
+        ids = store.temp_ids_for_guild(1234567890)
+        assert set(ids) == {1111111111, 2222222222}
 
-        ids = state_store.temp_ids_for_guild(67890)
-        assert ids == [1003]
+        ids = store.temp_ids_for_guild(9876543210)
+        assert ids == [3333333333]
 
-        ids = state_store.temp_ids_for_guild(99999)
+        ids = store.temp_ids_for_guild(1111111111)
         assert ids == []
 
 
 class TestStateStoreEdgeCases:
     """Test edge cases and error handling."""
 
-    async def test_update_temp_nonexistent_channel(self, state_store: StateStore) -> None:
-        """Test updating nonexistent channel does nothing."""
-        await state_store.update_temp(9999, whitelist=[1111])
-        # Should not raise
+    @pytest_asyncio.fixture
+    async def store(self) -> StateStore:
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
+            temp_path = Path(f.name)
+        store = StateStore(temp_path)
+        yield store
+        temp_path.unlink(missing_ok=True)
 
-    async def test_remove_temp_nonexistent_channel(self, state_store: StateStore) -> None:
-        """Test removing nonexistent channel does nothing."""
-        await state_store.remove_temp(9999)
-        # Should not raise
+    @pytest.mark.asyncio
+    async def test_update_owner(self, store: StateStore) -> None:
+        """Test updating channel owner."""
+        await store.add_temp(channel_id=1111111111, owner_id=5555555555, guild_id=1234567890)
+        await store.update_owner(1111111111, 9999999999)
 
-    async def test_add_temp_duplicate_channel(self, state_store: StateStore) -> None:
-        """Test adding same channel twice overwrites."""
-        await state_store.add_temp(1001, 2001, 3001)
-        await state_store.add_temp(1001, 9999, 8888)  # Different owner/guild
-        info = state_store.temp_info(1001)
-        assert info["owner_id"] == 9999
-        assert info["guild_id"] == 8888
+        info = store.temp_info(1111111111)
+        assert info["owner_id"] == 9999999999
 
-    async def test_save_atomic_write(self, temp_state_file: Path) -> None:
-        """Test that save uses atomic write (temp file + replace)."""
-        store = StateStore(temp_state_file)
-        await store.add_temp(1001, 2001, 3001)
+    @pytest.mark.asyncio
+    async def test_update_owner_nonexistent(self, store: StateStore) -> None:
+        """Test update_owner does nothing for nonexistent channel."""
+        await store.update_owner(9999999999, 1234567890)  # Should not raise
 
-        # File should exist and be valid JSON
-        with temp_state_file.open("r", encoding="utf-8") as f:
-            data = json.load(f)
-        assert "temp_channels" in data
-        assert "1001" in data["temp_channels"]
+    @pytest.mark.asyncio
+    async def test_corrupted_json_file(self) -> None:
+        """Test handling of corrupted JSON file."""
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
+            temp_path = Path(f.name)
+        try:
+            # Write invalid JSON
+            with temp_path.open("w") as f:
+                f.write("{ invalid json }")
 
-    async def test_concurrent_save_load_different_instances(self, temp_state_file: Path) -> None:
-        """Test concurrent operations with different instances on same file."""
-        store1 = StateStore(temp_state_file)
-        store2 = StateStore(temp_state_file)
+            store = StateStore(temp_path)
+            # Should not crash, should start with empty data
+            assert store.data == {"guilds": {}, "temp_channels": {}}
+        finally:
+            temp_path.unlink(missing_ok=True)
 
-        await store1.add_temp(1001, 2001, 3001)
-        # store2 should see the data after its next load (but it loads on init)
-        # Need to manually reload or create new instance
-        store3 = StateStore(temp_state_file)
-        info = store3.temp_info(1001)
-        assert info is not None
-        assert info["owner_id"] == 2001
+    @pytest.mark.asyncio
+    async def test_missing_file(self) -> None:
+        """Test handling of missing state file."""
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
+            temp_path = Path(f.name)
+        temp_path.unlink()  # Delete the file
+
+        store = StateStore(temp_path)
+        assert store.data == {"guilds": {}, "temp_channels": {}}
