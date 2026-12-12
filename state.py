@@ -67,7 +67,7 @@ class StateStore:
             "guild_id": guild_id,
             "whitelist": [],
             "blacklist": [],
-            "locked": False,
+            "locked": True,
             "chat_mode": "open",
             "claim_allowed": False,
             "waiting_room_id": None,

@@ -5,11 +5,12 @@ Bot de Discord de **canales de voz temporales** estilo [tempvoice.xyz](https://t
 ## Características
 
 - Crea un canal de voz automáticamente al entrar al canal hub.
+- **Privado por defecto**: el canal se crea oculto para @everyone; solo el dueño y su whitelist lo ven y pueden entrar.
 - Panel de control dentro del canal con:
   - **Renombrar** el canal.
   - **Límite** de usuarios.
   - **Región** de voz (Brasil, Europa, EE. UU., etc.).
-  - **Privacidad**: bloquear o abrir la entrada.
+  - **Privacidad**: alterna entre **público** (visible para todos) y **privado** (oculto para @everyone, solo dueño y whitelist).
   - **Chat**: abierto para todos, solo whitelist o cerrado.
   - **Sala de espera**: crea un canal de espera y cierra el principal; el dueño admite a quien quiera.
   - **Whitelist** y **blacklist** por usuario.
@@ -20,6 +21,8 @@ Bot de Discord de **canales de voz temporales** estilo [tempvoice.xyz](https://t
   - **Permitir reclamo**: activa o desactiva esa opción.
   - **Transferir** el canal a otro miembro conectado.
   - **Eliminar** el canal temporal.
+- Solo el **dueño del canal temporal** puede usar su panel (no administradores del servidor).
+- Solo el **owner del servidor** puede ejecutar `/setup`.
 - Si el dueño se va, otro miembro conectado puede **reclamar** el canal (solo con permiso).
 - El canal se elimina automáticamente cuando quedan vacíos tanto el canal principal como la sala de espera.
 - Configuración por servidor con `/setup`, guardada en `data/state.json`.
@@ -104,7 +107,7 @@ Todos los parámetros son opcionales.
 
 | Comando | Descripción |
 | --- | --- |
-| `/setup` | Crea o configura automáticamente la categoría, el canal hub y la plantilla. Solo administradores. |
+| `/setup` | Crea o configura automáticamente la categoría, el canal hub y la plantilla. **Solo owner del servidor**. |
 | `/panel` | Vuelve a enviar el panel de control dentro de un canal temporal. |
 
 La plantilla por defecto es `🔊 {usuario}`. Puedes cambiarla en `/setup` con el parámetro `plantilla`, por ejemplo `Sala de {usuario}`.
@@ -118,7 +121,7 @@ La plantilla por defecto es `🔊 {usuario}`. Puedes cambiarla en `/setup` con e
 | 🌍 Región | Cambia la región de voz del canal. |
 | 💬 Chat | Alterna entre chat abierto, solo whitelist y cerrado. |
 | ⏳ Sala de espera | Crea un canal de espera y cierra el principal; al volver a pulsarlo puedes admitir gente. |
-| 🔒 Privacidad | Bloquea o abre el canal. |
+| 🔒 Privacidad | Alterna entre **público** (visible para todos) y **privado** (oculto para @everyone, solo dueño y whitelist). |
 | ✅ Whitelist | Permite entrar a usuarios aunque el canal esté privado. |
 | ⛔ Blacklist | Bloquea y expulsa a usuarios del canal y de la sala de espera. |
 | 📨 Invitar | Da acceso a alguien y le envía un DM con el enlace. |
@@ -129,7 +132,7 @@ La plantilla por defecto es `🔊 {usuario}`. Puedes cambiarla en `/setup` con e
 | 👑 Transferir | Pasa el canal a otro miembro conectado. |
 | 🗑️ Eliminar | Borra el canal temporal y su sala de espera. |
 
-Los paneles creados antes de esta actualización no muestran los botones nuevos hasta que ejecutes `/panel` dentro del canal temporal.
+**Solo el dueño del canal temporal** puede usar los botones del panel (ni administradores ni otros usuarios).
 
 ### Sala de espera
 

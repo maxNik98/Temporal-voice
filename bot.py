@@ -287,8 +287,8 @@ class TemporalVoiceBot(commands.Bot):
                 overwrites.pop(key)
 
         overwrites[guild.default_role] = discord.PermissionOverwrite(
-            view_channel=True,
-            connect=not (locked or waiting is not None),
+            view_channel=not locked,
+            connect=not locked,
             send_messages=chat_mode == "open",
         )
         overwrites[guild.me] = discord.PermissionOverwrite(
@@ -334,11 +334,13 @@ class TemporalVoiceBot(commands.Bot):
                 "No se pudieron actualizar los permisos de %s: %s", channel.id, exc
             )
 
-        # La sala de espera también respeta la blacklist.
+        # La sala de espera también respeta la blacklist y el bloqueo.
         if waiting is not None:
             waiting_overwrites = {
                 guild.default_role: discord.PermissionOverwrite(
-                    view_channel=True, connect=True, send_messages=True
+                    view_channel=not locked,
+                    connect=not locked,
+                    send_messages=not locked,
                 ),
                 guild.me: discord.PermissionOverwrite(
                     view_channel=True,
@@ -474,7 +476,7 @@ class TemporalVoiceBot(commands.Bot):
         owner_id = _int_or_none(info.get("owner_id"))
         overwrites = {
             channel.guild.default_role: discord.PermissionOverwrite(
-                view_channel=True, connect=True, send_messages=True
+                view_channel=False, connect=False, send_messages=False
             ),
             channel.guild.me: discord.PermissionOverwrite(
                 view_channel=True,
@@ -640,7 +642,7 @@ class TemporalVoiceBot(commands.Bot):
 
             overwrites = {
                 guild.default_role: discord.PermissionOverwrite(
-                    view_channel=True, connect=True
+                    view_channel=False, connect=False
                 ),
                 member: discord.PermissionOverwrite(
                     view_channel=True,
@@ -773,10 +775,7 @@ class TemporalVoiceBot(commands.Bot):
 
     @staticmethod
     def can_manage(interaction: discord.Interaction, info: dict) -> bool:
-        if interaction.user.id == _int_or_none(info.get("owner_id")):
-            return True
-        perms = getattr(interaction.user, "guild_permissions", None)
-        return bool(perms and perms.manage_guild)
+        return interaction.user.id == _int_or_none(info.get("owner_id"))
 
     # ------------------------------------------------------------------
     # Eventos
@@ -910,9 +909,9 @@ class TemporalVoiceBot(commands.Bot):
         # Discord invalida la interacción si no se responde en 3 segundos.
         await interaction.response.defer(ephemeral=True, thinking=True)
 
-        if not interaction.user.guild_permissions.manage_guild:
+        if interaction.user.id != guild.owner_id:
             await interaction.followup.send(
-                "Necesitas el permiso **Gestionar servidor**.", ephemeral=True
+                "Solo el **owner del servidor** puede usar este comando.", ephemeral=True
             )
             return
 
