@@ -905,8 +905,13 @@ class TemporalVoiceBot(commands.Bot):
                 "Este comando solo funciona en un servidor.", ephemeral=True
             )
             return
+
+        # Confirmar la interacción de inmediato: crear canales puede tardar y
+        # Discord invalida la interacción si no se responde en 3 segundos.
+        await interaction.response.defer(ephemeral=True, thinking=True)
+
         if not interaction.user.guild_permissions.manage_guild:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 "Necesitas el permiso **Gestionar servidor**.", ephemeral=True
             )
             return
@@ -914,7 +919,7 @@ class TemporalVoiceBot(commands.Bot):
         guild = interaction.guild
         me = guild.me
         if me is None:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 "No pude obtener mis permisos en este servidor.", ephemeral=True
             )
             return
@@ -943,14 +948,11 @@ class TemporalVoiceBot(commands.Bot):
             missing.append(f"Gestionar canales en {target_category.mention}")
 
         if missing:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 "Me faltan estos permisos:\n- " + "\n- ".join(missing),
                 ephemeral=True,
             )
             return
-
-        # Crear canales puede tardar; diferimos para no superar los 3 segundos.
-        await interaction.response.defer(ephemeral=True, thinking=True)
 
         created_category = False
         created_hub = False
