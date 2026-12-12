@@ -108,6 +108,30 @@ docker build -t temporal-voice .
 docker run -e DISCORD_TOKEN=tu_token temporal-voice
 ```
 
+### Wispbyte
+
+Tu repo es público, así que Wispbyte puede leerlo sin token de GitHub:
+
+1. Crea una cuenta en [wispbyte.com/client](https://wispbyte.com/client).
+2. Crea un servidor y elige la imagen de **Python** (Python 3.12 o superior).
+3. Espera a que termine la instalación.
+4. Entra a **Files → GitHub** y conecta este repositorio:
+   `https://github.com/maxNik98/Temporal-voice`
+5. En **Startup** configura:
+   - **Startup command:** `python bot.py` (si falla, `python3 bot.py`)
+   - **Additional Python Packages:** `discord.py python-dotenv` (si el panel no instala `requirements.txt` solo)
+   - **Environment Variables:**
+     - `DISCORD_TOKEN` = el token de tu bot
+     - `GUILD_ID` = el ID de tu servidor (opcional)
+6. Abre la **Console** y pulsa **Start**.
+7. Revisa la consola: debe aparecer `Conectado como ...` y el enlace de invitación.
+
+Si la consola dice `No module named 'discord'`, instala las dependencias desde la consola del servidor:
+
+```sh
+pip install -r requirements.txt
+```
+
 ### Nota sobre persistencia
 
 La configuración se guarda en `data/state.json`, que está en `.gitignore`. Si el hosting borra los archivos en cada despliegue, tendrás que ejecutar `/setup` otra vez después de cada actualización. Para evitarlo, usa un hosting con disco persistente o ejecuta `/setup` de nuevo.
