@@ -68,6 +68,7 @@ class TemporalVoiceBot(commands.Bot):
         self.store = StateStore(STATE_FILE)
         self._delete_tasks: dict[int, asyncio.Task] = {}
         self._create_lock = asyncio.Lock()
+        self._overwrite_locks: dict[int, asyncio.Lock] = {}
 
     async def close(self) -> None:
         tasks = list(self._delete_tasks.values())
@@ -266,10 +267,27 @@ class TemporalVoiceBot(commands.Bot):
         overwrite = channel.overwrites_for(channel.guild.default_role)
         return overwrite.connect is False
 
+    def _get_overwrite_lock(self, channel_id: int) -> asyncio.Lock:
+        lock = self._overwrite_locks.get(channel_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._overwrite_locks[channel_id] = lock
+        return lock
+
     async def apply_overwrites(
         self, channel: discord.VoiceChannel, info: Optional[dict] = None
     ) -> None:
         """Recalcula los permisos del canal según whitelist, blacklist y chat."""
+        info = info if info is not None else self.store.temp_info(channel.id)
+        if info is None or channel.guild.me is None:
+            return
+        # Serializar por canal para evitar race conditions (last-write-wins)
+        async with self._get_overwrite_lock(channel.id):
+            await self._apply_overwrites_internal(channel, info)
+
+    async def _apply_overwrites_internal(
+        self, channel: discord.VoiceChannel, info: Optional[dict] = None
+    ) -> None:
         info = info if info is not None else self.store.temp_info(channel.id)
         if info is None or channel.guild.me is None:
             return
@@ -305,8 +323,6 @@ class TemporalVoiceBot(commands.Bot):
         overwrites[guild.me] = discord.PermissionOverwrite(
             view_channel=True,
             connect=True,
-            manage_channels=True,
-            manage_roles=True,
             move_members=True,
             send_messages=True,
             embed_links=True,
@@ -316,7 +332,6 @@ class TemporalVoiceBot(commands.Bot):
             overwrites[_member_target(owner_id)] = discord.PermissionOverwrite(
                 view_channel=True,
                 connect=True,
-                manage_channels=True,
                 move_members=True,
                 send_messages=True,
                 read_message_history=True,
@@ -356,8 +371,6 @@ class TemporalVoiceBot(commands.Bot):
                 guild.me: discord.PermissionOverwrite(
                     view_channel=True,
                     connect=True,
-                    manage_channels=True,
-                    manage_roles=True,
                     move_members=True,
                     send_messages=True,
                     embed_links=True,
@@ -369,7 +382,6 @@ class TemporalVoiceBot(commands.Bot):
                     discord.PermissionOverwrite(
                         view_channel=True,
                         connect=True,
-                        manage_channels=True,
                         move_members=True,
                         send_messages=True,
                         read_message_history=True,
@@ -492,8 +504,6 @@ class TemporalVoiceBot(commands.Bot):
             channel.guild.me: discord.PermissionOverwrite(
                 view_channel=True,
                 connect=True,
-                manage_channels=True,
-                manage_roles=True,
                 move_members=True,
                 send_messages=True,
                 embed_links=True,
@@ -504,7 +514,6 @@ class TemporalVoiceBot(commands.Bot):
             overwrites[_member_target(owner_id)] = discord.PermissionOverwrite(
                 view_channel=True,
                 connect=True,
-                manage_channels=True,
                 move_members=True,
                 send_messages=True,
                 read_message_history=True,
@@ -658,7 +667,6 @@ class TemporalVoiceBot(commands.Bot):
                 member: discord.PermissionOverwrite(
                     view_channel=True,
                     connect=True,
-                    manage_channels=True,
                     move_members=True,
                     send_messages=True,
                     read_message_history=True,
@@ -666,8 +674,6 @@ class TemporalVoiceBot(commands.Bot):
                 guild.me: discord.PermissionOverwrite(
                     view_channel=True,
                     connect=True,
-                    manage_channels=True,
-                    manage_roles=True,
                     move_members=True,
                     send_messages=True,
                     embed_links=True,
