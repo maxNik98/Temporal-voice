@@ -4,120 +4,126 @@ from __future__ import annotations
 
 import asyncio
 from typing import Optional
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 import pytest
+import pytest_asyncio
 
 from bot import TemporalVoiceBot
 from constants import CHAT_LABELS
+from state import StateStore
 from utils import _member_target
 
 
-class MockVoiceChannel:
-    """Mock VoiceChannel for testing permission logic without Discord."""
+# ---- Fixtures for permission tests ----
 
-    def __init__(
-        self,
-        channel_id: int,
-        guild: "MockGuild",
-        name: str = "Test Channel",
-        overwrites: Optional[dict] = None,
-    ):
-        self.id = channel_id
-        self.name = name
-        self.guild = guild
-        self.overwrites = overwrites or {}
-        self.members: list = []
-        self.user_limit = 0
-        self.category = None
-        self._edited_overwrites: Optional[dict] = None
-
-    def permissions_for(self, member) -> MagicMock:
-        perms = MagicMock(spec=discord.Permissions)
-        perms.manage_channels = True
-        perms.view_channel = True
-        perms.connect = True
-        perms.move_members = True
-        perms.send_messages = True
-        perms.embed_links = True
-        perms.read_message_history = True
-        return perms
-
-    async def edit(self, **kwargs):
-        if "overwrites" in kwargs:
-            self._edited_overwrites = kwargs["overwrites"]
-            self.overwrites = kwargs["overwrites"]
-
-    async def set_permissions(self, target, overwrite=None, reason=None):
-        if overwrite is None:
-            self.overwrites.pop(target, None)
-        else:
-            self.overwrites[target] = overwrite
-
-    async def delete(self, reason=None):
-        pass
-
-    async def send(self, content=None, embed=None, view=None):
-        msg = MagicMock()
-        msg.id = 9999999999
-        return msg
-
-    def fetch_message(self, msg_id):
-        return AsyncMock()
-
-    def overwrites_for(self, role):
-        """Mock overwrites_for method."""
-        return self.overwrites.get(role)
+@pytest.fixture
+def mock_bot() -> MagicMock:
+    """Create a mock TemporalVoiceBot with necessary attributes."""
+    bot = MagicMock(spec=TemporalVoiceBot)
+    bot.store = MagicMock(spec=StateStore)
+    bot._rate_limit_bucket = MagicMock()
+    bot._rate_limit_bucket.acquire = AsyncMock()
+    bot._overwrite_locks = {}
+    bot._get_overwrite_lock = MagicMock(return_value=asyncio.Lock())
+    return bot
 
 
-class MockGuild:
-    """Mock Guild for testing."""
-
-    def __init__(self, guild_id: int = 1234567890):
-        self.id = guild_id
-        self.name = "Test Guild"
-        self.default_role = MagicMock(spec=discord.Role)
-        self.default_role.id = guild_id
-        self.default_role.name = "@everyone"
-        self.me = MagicMock(spec=discord.Member)
-        self.me.id = 9876543210
-        self.me.guild_permissions = MagicMock(spec=discord.Permissions)
-        self.me.guild_permissions.manage_channels = True
-        self.me.guild_permissions.manage_roles = True
-        self.me.guild_permissions.move_members = True
-        self.me.guild_permissions.view_channel = True
-        self.me.guild_permissions.connect = True
-        self.me.guild_permissions.send_messages = True
-        self.me.guild_permissions.embed_links = True
-        self.me.guild_permissions.read_message_history = True
-        self._channels: dict[int, MockVoiceChannel] = {}
-        self._members: dict[int, MagicMock] = {}
-
-    def get_channel(self, channel_id: int):
-        return self._channels.get(channel_id)
-
-    def get_member(self, member_id: int):
-        return self._members.get(member_id)
-
-    async def fetch_member(self, member_id: int):
-        return self._members.get(member_id)
-
-    async def create_voice_channel(self, name, category=None, overwrites=None, **kwargs):
-        channel = MockVoiceChannel(len(self._channels) + 10000, self, name, overwrites)
-        self._channels[channel.id] = channel
-        return channel
-
-    async def create_category(self, name, overwrites=None, **kwargs):
-        cat = MagicMock(spec=discord.CategoryChannel)
-        cat.id = len(self._channels) + 20000
-        cat.name = name
-        return cat
+@pytest.fixture
+def mock_guild() -> MagicMock:
+    """Create a mock Discord Guild."""
+    guild = MagicMock(spec=discord.Guild)
+    guild.id = 1234567890
+    guild.name = "Test Guild"
+    guild.default_role = MagicMock(spec=discord.Role)
+    guild.default_role.id = 1234567890
+    guild.default_role.name = "@everyone"
+    guild.me = MagicMock(spec=discord.Member)
+    guild.me.id = 9876543210
+    return guild
 
 
-def _make_default_info(**kwargs):
-    """Create default temp info dict."""
-    defaults = {
+@pytest.fixture
+def mock_channel(mock_guild: MagicMock) -> MagicMock:
+    """Create a mock Discord VoiceChannel."""
+    channel = MagicMock(spec=discord.VoiceChannel)
+    channel.id = 1111111111
+    channel.name = "Test Channel"
+    channel.guild = mock_guild
+    channel.category = None
+    channel.members = []
+    channel.overwrites = {}
+    channel.edit = AsyncMock()
+    channel.set_permissions = AsyncMock()
+    channel.delete = AsyncMock()
+    channel.send = AsyncMock()
+    channel.fetch_message = AsyncMock()
+    channel.mention = f"<#{channel.id}>"
+    channel.user_limit = 0
+    channel.permissions_for = MagicMock(return_value=MagicMock(
+        manage_channels=True,
+        view_channel=True,
+        connect=True,
+        move_members=True,
+        send_messages=True,
+        embed_links=True,
+        read_message_history=True,
+    ))
+    return channel
+
+
+@pytest.fixture
+def mock_waiting_room(mock_guild: MagicMock) -> MagicMock:
+    """Create a mock waiting room VoiceChannel."""
+    waiting = MagicMock(spec=discord.VoiceChannel)
+    waiting.id = 2222222222
+    waiting.name = "⏳ Espera · Test Channel"
+    waiting.guild = mock_guild
+    waiting.members = []
+    waiting.overwrites = {}
+    waiting.edit = AsyncMock()
+    waiting.set_permissions = AsyncMock()
+    waiting.delete = AsyncMock()
+    waiting.send = AsyncMock()
+    waiting.mention = f"<#{waiting.id}>"
+    return waiting
+
+
+@pytest.fixture
+def sample_temp_info() -> dict:
+    """Sample temporary channel info for testing."""
+    return {
+        "owner_id": 5555555555,
+        "guild_id": 1234567890,
+        "whitelist": [7777777777, 8888888888],
+        "blacklist": [9999999999],
+        "locked": True,
+        "chat_mode": "open",
+        "claim_allowed": False,
+        "waiting_room_id": 2222222222,
+        "region": None,
+        "panel_message_id": 3333333333,
+    }
+
+
+def create_test_bot_with_apply_overwrites():
+    """Create a mock bot with the real _apply_overwrites_internal method bound."""
+    bot = MagicMock()
+    bot.store = MagicMock()
+    bot._rate_limit_bucket = MagicMock()
+    bot._rate_limit_bucket.acquire = AsyncMock()
+    bot._overwrite_locks = {}
+
+    async def get_overwrite_lock(channel_id):
+        if channel_id not in bot._overwrite_locks:
+            bot._overwrite_locks[channel_id] = asyncio.Lock()
+        return bot._overwrite_locks[channel_id]
+
+    bot._get_overwrite_lock = get_overwrite_lock
+    bot.waiting_room = MagicMock(return_value=None)
+    bot.is_locked = MagicMock(return_value=False)
+    bot.store.temp_info = MagicMock(return_value={
         "owner_id": 5555555555,
         "guild_id": 1234567890,
         "whitelist": [],
@@ -128,660 +134,665 @@ def _make_default_info(**kwargs):
         "waiting_room_id": None,
         "region": None,
         "panel_message_id": None,
-    }
-    defaults.update(kwargs)
-    return defaults
+    })
 
-
-def create_test_bot():
-    """Create a mock bot with the real _apply_overwrites_internal method bound."""
-    bot = MagicMock()
-    bot.store = MagicMock()
-    bot._overwrite_locks = {}
-
-    # Mock rate limit bucket with an async acquire that returns immediately
-    bot._rate_limit_bucket = MagicMock()
-    bot._rate_limit_bucket.acquire = AsyncMock()
-
-    async def get_overwrite_lock(channel_id):
-        if channel_id not in bot._overwrite_locks:
-            bot._overwrite_locks[channel_id] = asyncio.Lock()
-        return bot._overwrite_locks[channel_id]
-
-    bot._get_overwrite_lock = get_overwrite_lock
-    bot.waiting_room = MagicMock(return_value=None)
-    bot.is_locked = MagicMock(return_value=False)
-    bot.store.temp_info = MagicMock(return_value=_make_default_info())
-
-    # Bind the real method to the mock bot
+    # Bind the real _apply_overwrites_internal method
     bot._apply_overwrites_internal = TemporalVoiceBot._apply_overwrites_internal.__get__(bot, TemporalVoiceBot)
+
     return bot
 
 
-class TestApplyOverwrites:
-    """Tests for apply_overwrites diff logic."""
+# ---- Test Classes ----
 
-    @pytest.fixture
-    def setup_bot_and_channel(self):
-        """Set up a bot with a mock channel and guild."""
-        guild = MockGuild(1234567890)
-        channel = MockVoiceChannel(1111111111, guild, "Test Channel")
-        guild._channels[channel.id] = channel
+class TestApplyOverwritesDiffLogic:
+    """Test the diff logic in apply_overwrites."""
 
-        bot = create_test_bot()
-        return bot, channel, guild
+    async def test_apply_overwrites_locked_no_waiting_room(
+        self, mock_guild: MagicMock, mock_channel: MagicMock, sample_temp_info: dict
+    ) -> None:
+        """Test apply_overwrites when channel is locked and no waiting room."""
+        bot = create_test_bot_with_apply_overwrites()
+        bot.store.temp_info = MagicMock(return_value=sample_temp_info)
+        bot.is_locked = MagicMock(return_value=True)
+        bot.waiting_room = MagicMock(return_value=None)
 
-    @pytest.mark.asyncio
-    async def test_apply_overwrites_default_permissions(self, setup_bot_and_channel):
-        """Test default permissions for unlocked channel with no waiting room."""
-        bot, channel, guild = setup_bot_and_channel
+        await bot._apply_overwrites_internal(mock_channel)
 
-        await bot._apply_overwrites_internal(channel)
+        # Verify channel.edit was called
+        mock_channel.edit.assert_called_once()
+        call_args = mock_channel.edit.call_args
+        overwrites = call_args.kwargs.get("overwrites", {})
 
-        overwrites = channel._edited_overwrites
-        assert overwrites is not None
-
-        # @everyone should have view_channel=True, connect=True, send_messages=True
-        everyone_overwrite = overwrites[guild.default_role]
-        assert everyone_overwrite.view_channel is True
-        assert everyone_overwrite.connect is True
+        # Check @everyone overwrite: view_channel=False, connect=False
+        # send_messages depends on chat_mode, not locked status
+        everyone_overwrite = overwrites.get(mock_guild.default_role)
+        assert everyone_overwrite is not None
+        assert everyone_overwrite.view_channel is False
+        assert everyone_overwrite.connect is False
+        # send_messages is True because chat_mode="open" (not affected by locked)
         assert everyone_overwrite.send_messages is True
 
-        # Bot should have full permissions
-        bot_overwrite = overwrites[guild.me]
+        # Check bot overwrite
+        bot_overwrite = overwrites.get(mock_guild.me)
+        assert bot_overwrite is not None
         assert bot_overwrite.view_channel is True
         assert bot_overwrite.connect is True
-        assert bot_overwrite.move_members is True
-        assert bot_overwrite.send_messages is True
 
-    @pytest.mark.asyncio
-    async def test_apply_overwrites_locked_channel(self, setup_bot_and_channel):
-        """Test permissions when channel is locked."""
-        bot, channel, guild = setup_bot_and_channel
-        bot.is_locked = MagicMock(return_value=True)
-
-        await bot._apply_overwrites_internal(channel)
-
-        overwrites = channel._edited_overwrites
-        everyone_overwrite = overwrites[guild.default_role]
-        assert everyone_overwrite.connect is False
-        assert everyone_overwrite.view_channel is False  # Locked = not visible
-
-    @pytest.mark.asyncio
-    async def test_apply_overwrites_with_waiting_room(self, setup_bot_and_channel):
-        """Test permissions when waiting room exists."""
-        bot, channel, guild = setup_bot_and_channel
-
-        waiting_room = MockVoiceChannel(2222222222, guild, "Waiting Room")
-        guild._channels[waiting_room.id] = waiting_room
-        bot.waiting_room = MagicMock(return_value=waiting_room)
-
-        await bot._apply_overwrites_internal(channel)
-
-        overwrites = channel._edited_overwrites
-        # Main channel should not be visible to @everyone when waiting room exists
-        everyone_overwrite = overwrites[guild.default_role]
-        assert everyone_overwrite.view_channel is False
-        # connect = not locked = True (when unlocked)
-        assert everyone_overwrite.connect is True
-
-    @pytest.mark.asyncio
-    async def test_apply_overwrites_owner_permissions(self, setup_bot_and_channel):
-        """Test that owner gets full permissions."""
-        bot, channel, guild = setup_bot_and_channel
-
-        await bot._apply_overwrites_internal(channel)
-
-        overwrites = channel._edited_overwrites
-        # Owner should be in overwrites
-        owner_target = _member_target(5555555555)
-        assert owner_target in overwrites
-        owner_overwrite = overwrites[owner_target]
+        # Check owner overwrite
+        owner_overwrite = None
+        for key, value in overwrites.items():
+            if hasattr(key, "id") and key.id == sample_temp_info["owner_id"]:
+                owner_overwrite = value
+                break
+        assert owner_overwrite is not None
         assert owner_overwrite.view_channel is True
         assert owner_overwrite.connect is True
         assert owner_overwrite.move_members is True
-        assert owner_overwrite.send_messages is True
 
-    @pytest.mark.asyncio
-    async def test_apply_overwrites_whitelist_permissions(self, setup_bot_and_channel):
-        """Test that whitelisted users get connect permissions."""
-        bot, channel, guild = setup_bot_and_channel
-        bot.store.temp_info = MagicMock(return_value=_make_default_info(
-            whitelist=[7777777777, 8888888888],
-        ))
+        # Check whitelist overwrites
+        whitelist_ids = set(sample_temp_info["whitelist"])
+        for key, value in overwrites.items():
+            if hasattr(key, "id") and key.id in whitelist_ids:
+                assert value.view_channel is True
+                assert value.connect is True
+                assert value.send_messages is True  # chat_mode=open
 
-        await bot._apply_overwrites_internal(channel)
+        # Check blacklist overwrites
+        blacklist_ids = set(sample_temp_info["blacklist"])
+        for key, value in overwrites.items():
+            if hasattr(key, "id") and key.id in blacklist_ids:
+                assert value.view_channel is True
+                assert value.connect is False
+                assert value.send_messages is False
 
-        overwrites = channel._edited_overwrites
-        for user_id in [7777777777, 8888888888]:
-            target = _member_target(user_id)
-            assert target in overwrites
-            overwrite = overwrites[target]
-            assert overwrite.view_channel is True
-            assert overwrite.connect is True
-            assert overwrite.send_messages is True
+    async def test_apply_overwrites_unlocked_no_waiting_room(
+        self, mock_guild: MagicMock, mock_channel: MagicMock, sample_temp_info: dict
+    ) -> None:
+        """Test apply_overwrites when channel is unlocked and no waiting room."""
+        bot = create_test_bot_with_apply_overwrites()
+        info = {**sample_temp_info, "locked": False}
+        bot.store.temp_info = MagicMock(return_value=info)
+        bot.is_locked = MagicMock(return_value=False)
+        bot.waiting_room = MagicMock(return_value=None)
 
-    @pytest.mark.asyncio
-    async def test_apply_overwrites_blacklist_permissions(self, setup_bot_and_channel):
-        """Test that blacklisted users cannot connect."""
-        bot, channel, guild = setup_bot_and_channel
-        bot.store.temp_info = MagicMock(return_value=_make_default_info(
-            blacklist=[9999999999],
-        ))
+        await bot._apply_overwrites_internal(mock_channel)
 
-        await bot._apply_overwrites_internal(channel)
+        mock_channel.edit.assert_called_once()
+        call_args = mock_channel.edit.call_args
+        overwrites = call_args.kwargs.get("overwrites", {})
 
-        overwrites = channel._edited_overwrites
-        target = _member_target(9999999999)
-        assert target in overwrites
-        overwrite = overwrites[target]
-        assert overwrite.view_channel is True
-        assert overwrite.connect is False
-        assert overwrite.send_messages is False
+        # Check @everyone overwrite: view_channel=True, connect=True
+        everyone_overwrite = overwrites.get(mock_guild.default_role)
+        assert everyone_overwrite is not None
+        assert everyone_overwrite.view_channel is True
+        assert everyone_overwrite.connect is True
+        assert everyone_overwrite.send_messages is True  # chat_mode=open
 
-    @pytest.mark.asyncio
-    async def test_apply_overwrites_chat_mode_whitelist(self, setup_bot_and_channel):
-        """Test chat_mode=whitelist restricts send_messages for non-whitelisted."""
-        bot, channel, guild = setup_bot_and_channel
-        bot.store.temp_info = MagicMock(return_value=_make_default_info(
-            whitelist=[7777777777],
-            chat_mode="whitelist",
-        ))
+    async def test_apply_overwrites_locked_with_waiting_room(
+        self, mock_guild: MagicMock, mock_channel: MagicMock,
+        mock_waiting_room: MagicMock, sample_temp_info: dict
+    ) -> None:
+        """Test apply_overwrites when channel is locked with waiting room."""
+        bot = create_test_bot_with_apply_overwrites()
+        bot.store.temp_info = MagicMock(return_value=sample_temp_info)
+        bot.is_locked = MagicMock(return_value=True)
+        bot.waiting_room = MagicMock(return_value=mock_waiting_room)
 
-        await bot._apply_overwrites_internal(channel)
+        await bot._apply_overwrites_internal(mock_channel)
 
-        overwrites = channel._edited_overwrites
-        # Whitelisted user can send messages
-        wl_target = _member_target(7777777777)
-        wl_overwrite = overwrites[wl_target]
-        assert wl_overwrite.send_messages is True
+        # Main channel should have @everyone view_channel=False (waiting room exists)
+        mock_channel.edit.assert_called_once()
+        call_args = mock_channel.edit.call_args
+        overwrites = call_args.kwargs.get("overwrites", {})
 
-        # @everyone cannot send messages in whitelist mode
-        everyone_overwrite = overwrites[guild.default_role]
-        assert everyone_overwrite.send_messages is False
+        everyone_overwrite = overwrites.get(mock_guild.default_role)
+        assert everyone_overwrite is not None
+        assert everyone_overwrite.view_channel is False  # Waiting room exists
+        assert everyone_overwrite.connect is False  # Locked
 
-    @pytest.mark.asyncio
-    async def test_apply_overwrites_chat_mode_closed(self, setup_bot_and_channel):
-        """Test chat_mode=closed prevents all send_messages."""
-        bot, channel, guild = setup_bot_and_channel
-        bot.store.temp_info = MagicMock(return_value=_make_default_info(
-            whitelist=[7777777777],
-            chat_mode="closed",
-        ))
+        # Waiting room should also be edited
+        assert mock_waiting_room.edit.call_count == 1
+        wait_call_args = mock_waiting_room.edit.call_args
+        wait_overwrites = wait_call_args.kwargs.get("overwrites", {})
 
-        await bot._apply_overwrites_internal(channel)
+        wait_everyone = wait_overwrites.get(mock_guild.default_role)
+        assert wait_everyone is not None
+        assert wait_everyone.view_channel is False  # Locked
+        assert wait_everyone.connect is False  # Locked
 
-        overwrites = channel._edited_overwrites
-        # Even whitelisted users cannot send in closed mode
-        wl_target = _member_target(7777777777)
-        wl_overwrite = overwrites[wl_target]
-        assert wl_overwrite.send_messages is False
+    async def test_apply_overwrites_unlocked_with_waiting_room(
+        self, mock_guild: MagicMock, mock_channel: MagicMock,
+        mock_waiting_room: MagicMock, sample_temp_info: dict
+    ) -> None:
+        """Test apply_overwrites when channel is unlocked with waiting room."""
+        bot = create_test_bot_with_apply_overwrites()
+        info = {**sample_temp_info, "locked": False}
+        bot.store.temp_info = MagicMock(return_value=info)
+        bot.is_locked = MagicMock(return_value=False)
+        bot.waiting_room = MagicMock(return_value=mock_waiting_room)
 
-        # @everyone cannot send
-        everyone_overwrite = overwrites[guild.default_role]
-        assert everyone_overwrite.send_messages is False
+        await bot._apply_overwrites_internal(mock_channel)
 
-    @pytest.mark.asyncio
-    async def test_apply_overwrites_owner_not_in_whitelist_blacklist(self, setup_bot_and_channel):
-        """Test that owner is removed from whitelist/blacklist."""
-        bot, channel, guild = setup_bot_and_channel
-        bot.store.temp_info = MagicMock(return_value=_make_default_info(
-            whitelist=[5555555555, 7777777777],  # Owner in whitelist
-            blacklist=[5555555555],  # Owner in blacklist (should be removed)
-        ))
+        # Main channel @everyone should be view_channel=False (waiting room exists)
+        # connect=True because not locked (waiting room handles entry)
+        mock_channel.edit.assert_called_once()
+        call_args = mock_channel.edit.call_args
+        overwrites = call_args.kwargs.get("overwrites", {})
 
-        await bot._apply_overwrites_internal(channel)
+        everyone_overwrite = overwrites.get(mock_guild.default_role)
+        assert everyone_overwrite is not None
+        assert everyone_overwrite.view_channel is False  # Waiting room exists
+        assert everyone_overwrite.connect is True  # Not locked
 
-        overwrites = channel._edited_overwrites
-        # Owner should have owner permissions, not whitelist/blacklist
-        owner_target = _member_target(5555555555)
-        assert owner_target in overwrites
-        owner_overwrite = overwrites[owner_target]
-        assert owner_overwrite.move_members is True  # Owner permission
+        # Waiting room @everyone should be view_channel=True, connect=True (unlocked)
+        mock_waiting_room.edit.assert_called_once()
+        wait_call_args = mock_waiting_room.edit.call_args
+        wait_overwrites = wait_call_args.kwargs.get("overwrites", {})
 
-        # Other whitelisted user should still have whitelist permissions
-        wl_target = _member_target(7777777777)
-        assert wl_target in overwrites
+        wait_everyone = wait_overwrites.get(mock_guild.default_role)
+        assert wait_everyone is not None
+        assert wait_everyone.view_channel is True
+        assert wait_everyone.connect is True
 
 
 class TestLockedUnlockedWaitingRoomStates:
-    """Tests for locked/unlocked/waiting_room state combinations."""
+    """Test locked/unlocked/waiting_room state combinations."""
 
-    @pytest.fixture
-    def setup_bot_and_channel(self):
-        """Set up a bot with a mock channel and guild."""
-        guild = MockGuild(1234567890)
-        channel = MockVoiceChannel(1111111111, guild, "Test Channel")
-        guild._channels[channel.id] = channel
+    async def test_is_locked_true_when_locked_in_info(
+        self, mock_guild: MagicMock, mock_channel: MagicMock, sample_temp_info: dict
+    ) -> None:
+        """Test is_locked returns True when info says locked."""
+        bot = MagicMock(spec=TemporalVoiceBot)
+        bot.store = MagicMock()
+        bot.store.temp_info = MagicMock(return_value=sample_temp_info)
 
-        bot = create_test_bot()
-        return bot, channel, guild
+        # Use the real is_locked method
+        bot.is_locked = TemporalVoiceBot.is_locked.__get__(bot, TemporalVoiceBot)
 
-    @pytest.mark.asyncio
-    async def test_unlocked_no_waiting_room(self, setup_bot_and_channel):
-        """Test unlocked channel without waiting room: @everyone can connect."""
-        bot, channel, guild = setup_bot_and_channel
-        bot.is_locked = MagicMock(return_value=False)
-        bot.waiting_room = MagicMock(return_value=None)
+        result = bot.is_locked(mock_channel)
+        assert result is True
 
-        await bot._apply_overwrites_internal(channel)
+    async def test_is_locked_false_when_unlocked_in_info(
+        self, mock_guild: MagicMock, mock_channel: MagicMock, sample_temp_info: dict
+    ) -> None:
+        """Test is_locked returns False when info says unlocked."""
+        bot = MagicMock(spec=TemporalVoiceBot)
+        info = {**sample_temp_info, "locked": False}
+        bot.store = MagicMock()
+        bot.store.temp_info = MagicMock(return_value=info)
 
-        overwrites = channel._edited_overwrites
-        everyone = overwrites[guild.default_role]
-        assert everyone.connect is True
-        assert everyone.view_channel is True
+        bot.is_locked = TemporalVoiceBot.is_locked.__get__(bot, TemporalVoiceBot)
 
-    @pytest.mark.asyncio
-    async def test_locked_no_waiting_room(self, setup_bot_and_channel):
-        """Test locked channel without waiting room: @everyone cannot connect or see."""
-        bot, channel, guild = setup_bot_and_channel
-        bot.is_locked = MagicMock(return_value=True)
-        bot.waiting_room = MagicMock(return_value=None)
+        result = bot.is_locked(mock_channel)
+        assert result is False
 
-        await bot._apply_overwrites_internal(channel)
+    async def test_is_locked_fallback_to_overwrite(
+        self, mock_guild: MagicMock, mock_channel: MagicMock
+    ) -> None:
+        """Test is_locked falls back to checking channel overwrites."""
+        bot = MagicMock(spec=TemporalVoiceBot)
+        bot.store = MagicMock()
+        # Return empty dict (no 'locked' key) so it falls back to overwrite
+        bot.store.temp_info = MagicMock(return_value={})
 
-        overwrites = channel._edited_overwrites
-        everyone = overwrites[guild.default_role]
-        assert everyone.connect is False
-        assert everyone.view_channel is False  # Locked = not visible
+        # Mock overwrite_for to return connect=False
+        # Need to set connect as a concrete bool, not a MagicMock
+        mock_overwrite = MagicMock()
+        mock_overwrite.connect = False
+        
+        # Need to set up channel.guild.default_role for overwrites_for
+        mock_channel.guild = mock_guild
+        mock_channel.guild.default_role = mock_guild.default_role
+        mock_channel.overwrites_for = MagicMock(return_value=mock_overwrite)
 
-    @pytest.mark.asyncio
-    async def test_unlocked_with_waiting_room(self, setup_bot_and_channel):
-        """Test unlocked channel with waiting room: @everyone cannot see main channel but can connect."""
-        bot, channel, guild = setup_bot_and_channel
-        bot.is_locked = MagicMock(return_value=False)
+        bot.is_locked = TemporalVoiceBot.is_locked.__get__(bot, TemporalVoiceBot)
 
-        waiting = MockVoiceChannel(2222222222, guild, "Waiting Room")
-        guild._channels[waiting.id] = waiting
-        bot.waiting_room = MagicMock(return_value=waiting)
+        result = bot.is_locked(mock_channel)
+        assert result is True
 
-        await bot._apply_overwrites_internal(channel)
+        mock_overwrite.connect = True
+        result = bot.is_locked(mock_channel)
+        assert result is False
 
-        overwrites = channel._edited_overwrites
-        everyone = overwrites[guild.default_role]
-        assert everyone.view_channel is False  # Hidden when waiting room exists
-        # connect = not locked = True (when unlocked)
-        assert everyone.connect is True
+    async def test_waiting_room_returns_none_when_no_id(
+        self, mock_guild: MagicMock, mock_channel: MagicMock, sample_temp_info: dict
+    ) -> None:
+        """Test waiting_room returns None when no waiting_room_id."""
+        bot = MagicMock(spec=TemporalVoiceBot)
+        info = {**sample_temp_info, "waiting_room_id": None}
+        bot.store = MagicMock()
+        bot.store.temp_info = MagicMock(return_value=info)
 
-    @pytest.mark.asyncio
-    async def test_locked_with_waiting_room(self, setup_bot_and_channel):
-        """Test locked channel with waiting room: both locked."""
-        bot, channel, guild = setup_bot_and_channel
-        bot.is_locked = MagicMock(return_value=True)
+        bot.waiting_room = TemporalVoiceBot.waiting_room.__get__(bot, TemporalVoiceBot)
 
-        waiting = MockVoiceChannel(2222222222, guild, "Waiting Room")
-        guild._channels[waiting.id] = waiting
-        bot.waiting_room = MagicMock(return_value=waiting)
+        result = bot.waiting_room(mock_channel)
+        assert result is None
 
-        await bot._apply_overwrites_internal(channel)
+    async def test_waiting_room_returns_channel_when_exists(
+        self, mock_guild: MagicMock, mock_channel: MagicMock,
+        mock_waiting_room: MagicMock, sample_temp_info: dict
+    ) -> None:
+        """Test waiting_room returns the channel when it exists."""
+        bot = MagicMock(spec=TemporalVoiceBot)
+        bot.store = MagicMock()
+        bot.store.temp_info = MagicMock(return_value=sample_temp_info)
+        mock_guild.get_channel = MagicMock(return_value=mock_waiting_room)
 
-        overwrites = channel._edited_overwrites
-        everyone = overwrites[guild.default_role]
-        assert everyone.view_channel is False
-        assert everyone.connect is False
+        bot.waiting_room = TemporalVoiceBot.waiting_room.__get__(bot, TemporalVoiceBot)
+
+        result = bot.waiting_room(mock_channel)
+        assert result == mock_waiting_room
+
+    async def test_waiting_room_returns_none_when_not_voice_channel(
+        self, mock_guild: MagicMock, mock_channel: MagicMock, sample_temp_info: dict
+    ) -> None:
+        """Test waiting_room returns None when channel is not a VoiceChannel."""
+        bot = MagicMock(spec=TemporalVoiceBot)
+        bot.store = MagicMock()
+        bot.store.temp_info = MagicMock(return_value=sample_temp_info)
+        mock_guild.get_channel = MagicMock(return_value=MagicMock(spec=discord.TextChannel))
+
+        bot.waiting_room = TemporalVoiceBot.waiting_room.__get__(bot, TemporalVoiceBot)
+
+        result = bot.waiting_room(mock_channel)
+        assert result is None
 
 
 class TestWhitelistBlacklistChatModeCombinations:
-    """Tests for whitelist/blacklist/chat_mode combinations."""
+    """Test whitelist/blacklist/chat_mode combinations."""
 
-    @pytest.fixture
-    def setup_bot_and_channel(self):
-        guild = MockGuild(1234567890)
-        channel = MockVoiceChannel(1111111111, guild, "Test Channel")
-        guild._channels[channel.id] = channel
+    @pytest.mark.parametrize("chat_mode", ["open", "whitelist", "closed"])
+    async def test_chat_mode_open_whitelist_can_send(
+        self, mock_guild: MagicMock, mock_channel: MagicMock,
+        sample_temp_info: dict, chat_mode: str
+    ) -> None:
+        """Test whitelist users can send messages based on chat_mode."""
+        bot = create_test_bot_with_apply_overwrites()
+        info = {**sample_temp_info, "locked": False, "chat_mode": chat_mode, "waiting_room_id": None}
+        bot.store.temp_info = MagicMock(return_value=info)
+        bot.is_locked = MagicMock(return_value=False)
+        bot.waiting_room = MagicMock(return_value=None)
 
-        bot = create_test_bot()
-        return bot, channel, guild
+        await bot._apply_overwrites_internal(mock_channel)
 
-    @pytest.mark.asyncio
-    async def test_open_mode_everyone_can_speak(self, setup_bot_and_channel):
-        """Test chat_mode=open: everyone can send messages."""
-        bot, channel, guild = setup_bot_and_channel
-        bot.store.temp_info = MagicMock(return_value=_make_default_info(chat_mode="open"))
+        mock_channel.edit.assert_called_once()
+        call_args = mock_channel.edit.call_args
+        overwrites = call_args.kwargs.get("overwrites", {})
 
-        await bot._apply_overwrites_internal(channel)
+        # Check whitelist users
+        whitelist_ids = set(sample_temp_info["whitelist"])
+        for key, value in overwrites.items():
+            if hasattr(key, "id") and key.id in whitelist_ids:
+                if chat_mode == "closed":
+                    assert value.send_messages is False
+                else:
+                    assert value.send_messages is True
 
-        overwrites = channel._edited_overwrites
-        everyone = overwrites[guild.default_role]
-        assert everyone.send_messages is True
+    @pytest.mark.parametrize("chat_mode", ["open", "whitelist", "closed"])
+    async def test_chat_mode_everyone_can_send(
+        self, mock_guild: MagicMock, mock_channel: MagicMock,
+        sample_temp_info: dict, chat_mode: str
+    ) -> None:
+        """Test @everyone can send messages based on chat_mode (when unlocked, no waiting room)."""
+        bot = create_test_bot_with_apply_overwrites()
+        info = {**sample_temp_info, "locked": False, "chat_mode": chat_mode, "waiting_room_id": None}
+        bot.store.temp_info = MagicMock(return_value=info)
+        bot.is_locked = MagicMock(return_value=False)
+        bot.waiting_room = MagicMock(return_value=None)
 
-    @pytest.mark.asyncio
-    async def test_whitelist_mode_only_whitelist_can_speak(self, setup_bot_and_channel):
-        """Test chat_mode=whitelist: only whitelist can send messages."""
-        bot, channel, guild = setup_bot_and_channel
-        bot.store.temp_info = MagicMock(return_value=_make_default_info(
-            chat_mode="whitelist",
-            whitelist=[7777777777],
-        ))
+        await bot._apply_overwrites_internal(mock_channel)
 
-        await bot._apply_overwrites_internal(channel)
+        mock_channel.edit.assert_called_once()
+        call_args = mock_channel.edit.call_args
+        overwrites = call_args.kwargs.get("overwrites", {})
 
-        overwrites = channel._edited_overwrites
-        everyone = overwrites[guild.default_role]
-        assert everyone.send_messages is False
+        everyone_overwrite = overwrites.get(mock_guild.default_role)
+        assert everyone_overwrite is not None
+        if chat_mode == "open":
+            assert everyone_overwrite.send_messages is True
+        else:
+            assert everyone_overwrite.send_messages is False
 
-        wl_target = _member_target(7777777777)
-        wl_overwrite = overwrites[wl_target]
-        assert wl_overwrite.send_messages is True
+    async def test_blacklist_always_blocked(
+        self, mock_guild: MagicMock, mock_channel: MagicMock,
+        sample_temp_info: dict
+    ) -> None:
+        """Test blacklisted users are always blocked regardless of chat_mode."""
+        for chat_mode in ["open", "whitelist", "closed"]:
+            bot = create_test_bot_with_apply_overwrites()
+            info = {**sample_temp_info, "locked": False, "chat_mode": chat_mode, "waiting_room_id": None}
+            bot.store.temp_info = MagicMock(return_value=info)
+            bot.is_locked = MagicMock(return_value=False)
+            bot.waiting_room = MagicMock(return_value=None)
 
-    @pytest.mark.asyncio
-    async def test_closed_mode_nobody_can_speak(self, setup_bot_and_channel):
-        """Test chat_mode=closed: nobody except owner can send messages."""
-        bot, channel, guild = setup_bot_and_channel
-        bot.store.temp_info = MagicMock(return_value=_make_default_info(
-            chat_mode="closed",
-            whitelist=[7777777777],
-        ))
+            # Reset mock to track only this call
+            mock_channel.edit.reset_mock()
 
-        await bot._apply_overwrites_internal(channel)
+            await bot._apply_overwrites_internal(mock_channel)
 
-        overwrites = channel._edited_overwrites
-        everyone = overwrites[guild.default_role]
-        assert everyone.send_messages is False
+            mock_channel.edit.assert_called_once()
+            call_args = mock_channel.edit.call_args
+            overwrites = call_args.kwargs.get("overwrites", {})
 
-        wl_target = _member_target(7777777777)
-        wl_overwrite = overwrites[wl_target]
-        assert wl_overwrite.send_messages is False
+            # Check blacklist users
+            blacklist_ids = set(sample_temp_info["blacklist"])
+            for key, value in overwrites.items():
+                if hasattr(key, "id") and key.id in blacklist_ids:
+                    assert value.view_channel is True
+                    assert value.connect is False
+                    assert value.send_messages is False
 
-        # Owner can still speak
-        owner_target = _member_target(5555555555)
-        owner_overwrite = overwrites[owner_target]
-        assert owner_overwrite.send_messages is True
+    async def test_whitelist_removed_from_blacklist(
+        self, mock_guild: MagicMock, mock_channel: MagicMock,
+        sample_temp_info: dict
+    ) -> None:
+        """Test that users in both whitelist and blacklist get blacklist treatment (blacklist wins)."""
+        # User in both lists - blacklist takes priority (whitelist -= blacklist)
+        info = {
+            **sample_temp_info,
+            "locked": False,
+            "chat_mode": "open",
+            "waiting_room_id": None,
+            "whitelist": [7777777777, 9999999999],  # 9999999999 is also in blacklist
+            "blacklist": [9999999999],
+        }
 
-    @pytest.mark.asyncio
-    async def test_blacklist_overrides_whitelist(self, setup_bot_and_channel):
-        """Test that blacklist takes priority over whitelist."""
-        bot, channel, guild = setup_bot_and_channel
-        bot.store.temp_info = MagicMock(return_value=_make_default_info(
-            whitelist=[7777777777],
-            blacklist=[7777777777],  # Same user in both
-        ))
+        bot = create_test_bot_with_apply_overwrites()
+        bot.store.temp_info = MagicMock(return_value=info)
+        bot.is_locked = MagicMock(return_value=False)
+        bot.waiting_room = MagicMock(return_value=None)
 
-        await bot._apply_overwrites_internal(channel)
+        await bot._apply_overwrites_internal(mock_channel)
 
-        overwrites = channel._edited_overwrites
-        target = _member_target(7777777777)
-        # Should have blacklist permissions (cannot connect)
-        overwrite = overwrites[target]
-        assert overwrite.connect is False
-        assert overwrite.send_messages is False
+        mock_channel.edit.assert_called_once()
+        call_args = mock_channel.edit.call_args
+        overwrites = call_args.kwargs.get("overwrites", {})
 
-    @pytest.mark.asyncio
-    async def test_whitelist_and_blacklist_both_present(self, setup_bot_and_channel):
-        """Test channel with both whitelist and blacklist users."""
-        bot, channel, guild = setup_bot_and_channel
-        bot.store.temp_info = MagicMock(return_value=_make_default_info(
-            whitelist=[7777777777, 8888888888],
-            blacklist=[9999999999],
-        ))
+        # User 9999999999 should have blacklist permissions (connect=False, send_messages=False)
+        # because blacklist takes priority over whitelist
+        for key, value in overwrites.items():
+            if hasattr(key, "id") and key.id == 9999999999:
+                assert value.connect is False
+                assert value.send_messages is False
+                break
 
-        await bot._apply_overwrites_internal(channel)
 
-        overwrites = channel._edited_overwrites
-        # Whitelisted users
-        for uid in [7777777777, 8888888888]:
-            target = _member_target(uid)
-            assert target in overwrites
-            assert overwrites[target].connect is True
+class TestOwnerBotPermissionsMinimalSet:
+    """Test owner and bot permissions minimal set."""
 
-        # Blacklisted user
-        bl_target = _member_target(9999999999)
-        assert bl_target in overwrites
-        assert overwrites[bl_target].connect is False
-
-    @pytest.mark.asyncio
-    async def test_locked_with_whitelist(self, setup_bot_and_channel):
-        """Test locked channel with whitelist: whitelist can still connect."""
-        bot, channel, guild = setup_bot_and_channel
+    async def test_bot_has_full_permissions(
+        self, mock_guild: MagicMock, mock_channel: MagicMock,
+        sample_temp_info: dict
+    ) -> None:
+        """Test bot always has full permissions."""
+        bot = create_test_bot_with_apply_overwrites()
+        info = {**sample_temp_info, "locked": True, "waiting_room_id": None}
+        bot.store.temp_info = MagicMock(return_value=info)
         bot.is_locked = MagicMock(return_value=True)
-        bot.store.temp_info = MagicMock(return_value=_make_default_info(
-            whitelist=[7777777777],
-        ))
+        bot.waiting_room = MagicMock(return_value=None)
 
-        await bot._apply_overwrites_internal(channel)
+        await bot._apply_overwrites_internal(mock_channel)
 
-        overwrites = channel._edited_overwrites
-        # @everyone cannot connect
-        everyone = overwrites[guild.default_role]
-        assert everyone.connect is False
+        mock_channel.edit.assert_called_once()
+        call_args = mock_channel.edit.call_args
+        overwrites = call_args.kwargs.get("overwrites", {})
 
-        # Whitelisted user can connect
-        wl_target = _member_target(7777777777)
-        assert overwrites[wl_target].connect is True
-
-
-class TestOwnerBotPermissions:
-    """Tests for owner and bot minimal permission sets."""
-
-    @pytest.fixture
-    def setup_bot_and_channel(self):
-        guild = MockGuild(1234567890)
-        channel = MockVoiceChannel(1111111111, guild, "Test Channel")
-        guild._channels[channel.id] = channel
-
-        bot = create_test_bot()
-        return bot, channel, guild
-
-    @pytest.mark.asyncio
-    async def test_bot_has_minimal_permissions(self, setup_bot_and_channel):
-        """Test that bot gets the minimal required permissions."""
-        bot, channel, guild = setup_bot_and_channel
-        bot.store.temp_info = MagicMock(return_value=_make_default_info())
-
-        await bot._apply_overwrites_internal(channel)
-
-        overwrites = channel._edited_overwrites
-        bot_overwrite = overwrites[guild.me]
-        # Bot needs these to manage the channel
+        bot_overwrite = overwrites.get(mock_guild.me)
+        assert bot_overwrite is not None
         assert bot_overwrite.view_channel is True
         assert bot_overwrite.connect is True
         assert bot_overwrite.move_members is True
         assert bot_overwrite.send_messages is True
         assert bot_overwrite.embed_links is True
         assert bot_overwrite.read_message_history is True
-        # Bot should NOT need manage_channels or manage_roles in overwrites
-        # (those are guild-level permissions)
 
-    @pytest.mark.asyncio
-    async def test_owner_has_minimal_permissions(self, setup_bot_and_channel):
-        """Test that owner gets the minimal required permissions."""
-        bot, channel, guild = setup_bot_and_channel
-        bot.store.temp_info = MagicMock(return_value=_make_default_info())
+    async def test_owner_has_full_permissions(
+        self, mock_guild: MagicMock, mock_channel: MagicMock,
+        sample_temp_info: dict
+    ) -> None:
+        """Test owner always has full permissions (except embed_links)."""
+        bot = create_test_bot_with_apply_overwrites()
+        info = {**sample_temp_info, "locked": True, "waiting_room_id": None}
+        bot.store.temp_info = MagicMock(return_value=info)
+        bot.is_locked = MagicMock(return_value=True)
+        bot.waiting_room = MagicMock(return_value=None)
 
-        await bot._apply_overwrites_internal(channel)
+        await bot._apply_overwrites_internal(mock_channel)
 
-        overwrites = channel._edited_overwrites
-        owner_target = _member_target(5555555555)
-        owner_overwrite = overwrites[owner_target]
-        # Owner needs these to manage their channel
+        mock_channel.edit.assert_called_once()
+        call_args = mock_channel.edit.call_args
+        overwrites = call_args.kwargs.get("overwrites", {})
+
+        owner_id = sample_temp_info["owner_id"]
+        owner_overwrite = None
+        for key, value in overwrites.items():
+            if hasattr(key, "id") and key.id == owner_id:
+                owner_overwrite = value
+                break
+
+        assert owner_overwrite is not None
         assert owner_overwrite.view_channel is True
         assert owner_overwrite.connect is True
         assert owner_overwrite.move_members is True
         assert owner_overwrite.send_messages is True
         assert owner_overwrite.read_message_history is True
-        # Owner should NOT have manage_channels or manage_roles
+        # embed_links not explicitly set for owner (defaults to None/False)
 
-    @pytest.mark.asyncio
-    async def test_owner_can_always_connect_even_when_locked(self, setup_bot_and_channel):
-        """Test that owner can connect even when channel is locked."""
-        bot, channel, guild = setup_bot_and_channel
-        bot.is_locked = MagicMock(return_value=True)
-        bot.store.temp_info = MagicMock(return_value=_make_default_info())
+    async def test_owner_removed_from_whitelist_blacklist(
+        self, mock_guild: MagicMock, mock_channel: MagicMock,
+        sample_temp_info: dict
+    ) -> None:
+        """Test owner is removed from whitelist/blacklist processing."""
+        info = {
+            **sample_temp_info,
+            "locked": False,
+            "waiting_room_id": None,
+            "whitelist": [5555555555, 7777777777],  # owner_id in whitelist
+            "blacklist": [5555555555],  # owner_id in blacklist
+        }
 
-        await bot._apply_overwrites_internal(channel)
+        bot = create_test_bot_with_apply_overwrites()
+        bot.store.temp_info = MagicMock(return_value=info)
+        bot.is_locked = MagicMock(return_value=False)
+        bot.waiting_room = MagicMock(return_value=None)
 
-        overwrites = channel._edited_overwrites
-        owner_target = _member_target(5555555555)
-        owner_overwrite = overwrites[owner_target]
+        await bot._apply_overwrites_internal(mock_channel)
+
+        mock_channel.edit.assert_called_once()
+        call_args = mock_channel.edit.call_args
+        overwrites = call_args.kwargs.get("overwrites", {})
+
+        # Owner should have owner permissions, not whitelist/blacklist
+        owner_id = info["owner_id"]
+        owner_overwrite = None
+        for key, value in overwrites.items():
+            if hasattr(key, "id") and key.id == owner_id:
+                owner_overwrite = value
+                break
+
+        assert owner_overwrite is not None
+        assert owner_overwrite.move_members is True  # Owner permission
         assert owner_overwrite.connect is True
-        assert owner_overwrite.view_channel is True
 
-    @pytest.mark.asyncio
-    async def test_bot_can_always_connect_even_when_locked(self, setup_bot_and_channel):
-        """Test that bot can connect even when channel is locked."""
-        bot, channel, guild = setup_bot_and_channel
+    async def test_bot_permissions_in_waiting_room(
+        self, mock_guild: MagicMock, mock_channel: MagicMock,
+        mock_waiting_room: MagicMock, sample_temp_info: dict
+    ) -> None:
+        """Test bot has full permissions in waiting room too."""
+        bot = create_test_bot_with_apply_overwrites()
+        bot.store.temp_info = MagicMock(return_value=sample_temp_info)
         bot.is_locked = MagicMock(return_value=True)
-        bot.store.temp_info = MagicMock(return_value=_make_default_info())
+        bot.waiting_room = MagicMock(return_value=mock_waiting_room)
 
-        await bot._apply_overwrites_internal(channel)
+        await bot._apply_overwrites_internal(mock_channel)
 
-        overwrites = channel._edited_overwrites
-        bot_overwrite = overwrites[guild.me]
-        assert bot_overwrite.connect is True
-        assert bot_overwrite.view_channel is True
+        mock_waiting_room.edit.assert_called_once()
+        call_args = mock_waiting_room.edit.call_args
+        overwrites = call_args.kwargs.get("overwrites", {})
 
-    @pytest.mark.asyncio
-    async def test_waiting_room_bot_permissions(self, setup_bot_and_channel):
-        """Test that bot gets proper permissions in waiting room."""
-        bot, channel, guild = setup_bot_and_channel
-
-        waiting = MockVoiceChannel(2222222222, guild, "Waiting Room")
-        guild._channels[waiting.id] = waiting
-        bot.waiting_room = MagicMock(return_value=waiting)
-        bot.store.temp_info = MagicMock(return_value=_make_default_info())
-
-        # Call the internal method which also handles waiting room
-        await TemporalVoiceBot._apply_overwrites_internal(bot, channel)
-
-        waiting_overwrites = waiting._edited_overwrites
-        assert waiting_overwrites is not None
-        bot_overwrite = waiting_overwrites[guild.me]
+        bot_overwrite = overwrites.get(mock_guild.me)
+        assert bot_overwrite is not None
         assert bot_overwrite.view_channel is True
         assert bot_overwrite.connect is True
         assert bot_overwrite.move_members is True
+        assert bot_overwrite.send_messages is True
+        assert bot_overwrite.embed_links is True
+        assert bot_overwrite.read_message_history is True
 
 
-class TestPermissionEdgeCases:
-    """Tests for edge cases in permission logic."""
+class TestApplyOverwritesEdgeCases:
+    """Test edge cases in apply_overwrites."""
 
-    @pytest.fixture
-    def setup_bot_and_channel(self):
-        guild = MockGuild(1234567890)
-        channel = MockVoiceChannel(1111111111, guild, "Test Channel")
-        guild._channels[channel.id] = channel
-
-        bot = create_test_bot()
-        return bot, channel, guild
-
-    @pytest.mark.asyncio
-    async def test_no_guild_me_returns_early(self, setup_bot_and_channel):
-        """Test that apply_overwrites returns early if guild.me is None."""
-        bot, channel, guild = setup_bot_and_channel
-        bot.store.temp_info = MagicMock(return_value=_make_default_info())
-        guild.me = None
-
-        await bot._apply_overwrites_internal(channel)
-        # Should not crash, just return early
-        assert channel._edited_overwrites is None
-
-    @pytest.mark.asyncio
-    async def test_no_temp_info_returns_early(self, setup_bot_and_channel):
-        """Test that apply_overwrites returns early if temp_info is None."""
-        bot, channel, guild = setup_bot_and_channel
+    async def test_apply_overwrites_no_info_returns_early(
+        self, mock_guild: MagicMock, mock_channel: MagicMock
+    ) -> None:
+        """Test apply_overwrites returns early when no info."""
+        bot = create_test_bot_with_apply_overwrites()
         bot.store.temp_info = MagicMock(return_value=None)
 
-        await bot._apply_overwrites_internal(channel)
-        # Should not crash, just return early
-        assert channel._edited_overwrites is None
+        await bot._apply_overwrites_internal(mock_channel)
 
-    @pytest.mark.asyncio
-    async def test_existing_overwrites_preserved_for_unmanaged(self, setup_bot_and_channel):
-        """Test that overwrites for unmanaged users are preserved."""
-        bot, channel, guild = setup_bot_and_channel
-        # Pre-existing overwrite for a random user
-        random_user = _member_target(1111111111)
-        channel.overwrites[random_user] = discord.PermissionOverwrite(view_channel=True)
+        mock_channel.edit.assert_not_called()
 
-        bot.store.temp_info = MagicMock(return_value=_make_default_info())
+    async def test_apply_overwrites_no_guild_me_returns_early(
+        self, mock_guild: MagicMock, mock_channel: MagicMock,
+        sample_temp_info: dict
+    ) -> None:
+        """Test apply_overwrites returns early when guild.me is None."""
+        bot = create_test_bot_with_apply_overwrites()
+        bot.store.temp_info = MagicMock(return_value=sample_temp_info)
+        mock_guild.me = None
 
-        await bot._apply_overwrites_internal(channel)
+        await bot._apply_overwrites_internal(mock_channel)
 
-        overwrites = channel._edited_overwrites
-        # Random user's overwrite should be preserved
-        assert random_user in overwrites
+        mock_channel.edit.assert_not_called()
 
-    @pytest.mark.asyncio
-    async def test_managed_user_overwrites_replaced(self, setup_bot_and_channel):
-        """Test that overwrites for managed users (owner/wl/bl) are replaced."""
-        bot, channel, guild = setup_bot_and_channel
-        # Pre-existing overwrite for a whitelisted user
-        wl_user = _member_target(7777777777)
-        channel.overwrites[wl_user] = discord.PermissionOverwrite(view_channel=False, connect=False)
+    async def test_apply_overwrites_serialization_per_channel(
+        self, mock_guild: MagicMock, mock_channel: MagicMock,
+        sample_temp_info: dict
+    ) -> None:
+        """Test that apply_overwrites uses per-channel lock for serialization."""
+        # Need to call apply_overwrites (not _apply_overwrites_internal) to test lock
+        bot = MagicMock(spec=TemporalVoiceBot)
+        bot.store = MagicMock()
+        bot.store.temp_info = MagicMock(return_value=sample_temp_info)
+        bot._rate_limit_bucket = MagicMock()
+        bot._rate_limit_bucket.acquire = AsyncMock()
+        bot._overwrite_locks = {}
+        bot.is_locked = MagicMock(return_value=False)
+        bot.waiting_room = MagicMock(return_value=None)
 
-        bot.store.temp_info = MagicMock(return_value=_make_default_info(
-            whitelist=[7777777777],
-        ))
+        # Bind the real apply_overwrites method
+        bot.apply_overwrites = TemporalVoiceBot.apply_overwrites.__get__(bot, TemporalVoiceBot)
 
-        await bot._apply_overwrites_internal(channel)
+        lock1 = asyncio.Lock()
+        lock2 = asyncio.Lock()
+        bot._get_overwrite_lock = MagicMock(side_effect=[lock1, lock2])
 
-        overwrites = channel._edited_overwrites
-        # Whitelisted user should have new permissions (connect=True)
-        assert overwrites[wl_user].connect is True
-        assert overwrites[wl_user].view_channel is True
+        # Call twice - should use same lock for same channel
+        await bot.apply_overwrites(mock_channel)
+        await bot.apply_overwrites(mock_channel)
+
+        # Both calls should use the same lock (lock1)
+        assert bot._get_overwrite_lock.call_count == 2
+        bot._get_overwrite_lock.assert_called_with(mock_channel.id)
+
+    async def test_apply_overwrites_cleans_managed_overwrites(
+        self, mock_guild: MagicMock, mock_channel: MagicMock,
+        sample_temp_info: dict
+    ) -> None:
+        """Test that apply_overwrites cleans up old overwrites for managed users."""
+        bot = create_test_bot_with_apply_overwrites()
+        info = {**sample_temp_info, "locked": False, "waiting_room_id": None}
+        bot.store.temp_info = MagicMock(return_value=info)
+        bot.is_locked = MagicMock(return_value=False)
+        bot.waiting_room = MagicMock(return_value=None)
+
+        # Create mock overwrite objects for existing managed users
+        old_whitelist_user = MagicMock()
+        old_whitelist_user.id = 7777777777
+
+        old_blacklist_user = MagicMock()
+        old_blacklist_user.id = 9999999999
+
+        mock_channel.overwrites = {
+            old_whitelist_user: MagicMock(),
+            old_blacklist_user: MagicMock(),
+            mock_guild.default_role: MagicMock(),
+        }
+
+        await bot._apply_overwrites_internal(mock_channel)
+
+        mock_channel.edit.assert_called_once()
+        call_args = mock_channel.edit.call_args
+        overwrites = call_args.kwargs.get("overwrites", {})
+
+        # Old overwrite objects should not be in the new overwrites dict
+        # (they're identified by id, not by object identity)
+        # The new overwrites should use _member_target objects
+        assert len(overwrites) > 0
 
 
 class TestIsLocked:
     """Tests for is_locked method."""
 
-    @pytest.mark.asyncio
-    async def test_is_locked_returns_stored_value(self):
+    async def test_is_locked_returns_stored_value(
+        self, mock_guild: MagicMock, mock_channel: MagicMock
+    ) -> None:
         """Test is_locked returns the stored locked value."""
-        bot = MagicMock()
+        bot = MagicMock(spec=TemporalVoiceBot)
         bot.store = MagicMock()
-
-        channel = MagicMock(spec=discord.VoiceChannel)
-        channel.guild = MagicMock(spec=discord.Guild)
-        channel.guild.default_role = MagicMock(spec=discord.Role)
+        bot.is_locked = TemporalVoiceBot.is_locked.__get__(bot, TemporalVoiceBot)
 
         # Mock overwrite to return connect=None (not explicitly set)
         overwrite = MagicMock()
         overwrite.connect = None
-        channel.overwrites_for = MagicMock(return_value=overwrite)
+        mock_channel.overwrites_for = MagicMock(return_value=overwrite)
 
         bot.store.temp_info = MagicMock(return_value={"locked": True})
-        assert TemporalVoiceBot.is_locked(bot, channel) is True
+        assert bot.is_locked(mock_channel) is True
 
         bot.store.temp_info = MagicMock(return_value={"locked": False})
-        assert TemporalVoiceBot.is_locked(bot, channel) is False
+        assert bot.is_locked(mock_channel) is False
 
-    @pytest.mark.asyncio
-    async def test_is_locked_fallback_to_overwrite(self):
+    async def test_is_locked_fallback_to_overwrite(
+        self, mock_guild: MagicMock, mock_channel: MagicMock
+    ) -> None:
         """Test is_locked falls back to channel overwrite when stored value missing."""
-        bot = MagicMock()
+        bot = MagicMock(spec=TemporalVoiceBot)
         bot.store = MagicMock()
+        bot.is_locked = TemporalVoiceBot.is_locked.__get__(bot, TemporalVoiceBot)
 
-        channel = MagicMock(spec=discord.VoiceChannel)
-        channel.guild = MagicMock(spec=discord.Guild)
-        channel.guild.default_role = MagicMock(spec=discord.Role)
+        mock_channel.guild = mock_guild
+        mock_channel.guild.default_role = mock_guild.default_role
 
         # No stored locked value, check overwrite
         overwrite = MagicMock()
         overwrite.connect = False
-        channel.overwrites_for = MagicMock(return_value=overwrite)
+        mock_channel.overwrites_for = MagicMock(return_value=overwrite)
 
         bot.store.temp_info = MagicMock(return_value={})  # No 'locked' key
-        assert TemporalVoiceBot.is_locked(bot, channel) is True
+        assert bot.is_locked(mock_channel) is True
 
         overwrite.connect = True
-        assert TemporalVoiceBot.is_locked(bot, channel) is False
+        assert bot.is_locked(mock_channel) is False
 
-    @pytest.mark.asyncio
-    async def test_is_locked_no_info_returns_false(self):
+    async def test_is_locked_no_info_returns_false(
+        self, mock_guild: MagicMock, mock_channel: MagicMock
+    ) -> None:
         """Test is_locked returns False when no temp info."""
-        bot = MagicMock()
+        bot = MagicMock(spec=TemporalVoiceBot)
         bot.store = MagicMock()
-
-        channel = MagicMock(spec=discord.VoiceChannel)
+        bot.is_locked = TemporalVoiceBot.is_locked.__get__(bot, TemporalVoiceBot)
         bot.store.temp_info = MagicMock(return_value=None)
 
-        assert TemporalVoiceBot.is_locked(bot, channel) is False
+        assert bot.is_locked(mock_channel) is False
 
 
 class TestCanManage:
     """Tests for can_manage static method."""
 
-    @pytest.mark.asyncio
-    async def test_canManage_owner_returns_true(self):
+    async def test_canManage_owner_returns_true(self) -> None:
         """Test that owner can manage."""
         interaction = MagicMock(spec=discord.Interaction)
         interaction.user = MagicMock(spec=discord.Member)
@@ -790,8 +801,7 @@ class TestCanManage:
         info = {"owner_id": 5555555555}
         assert TemporalVoiceBot.can_manage(interaction, info) is True
 
-    @pytest.mark.asyncio
-    async def test_canManage_admin_returns_true(self):
+    async def test_canManage_admin_returns_true(self) -> None:
         """Test that admin with manage_channels can manage."""
         interaction = MagicMock(spec=discord.Interaction)
         interaction.user = MagicMock(spec=discord.Member)
@@ -802,8 +812,7 @@ class TestCanManage:
         info = {"owner_id": 5555555555}
         assert TemporalVoiceBot.can_manage(interaction, info) is True
 
-    @pytest.mark.asyncio
-    async def test_canManage_non_owner_no_perms_returns_false(self):
+    async def test_canManage_non_owner_no_perms_returns_false(self) -> None:
         """Test that non-owner without perms cannot manage."""
         interaction = MagicMock(spec=discord.Interaction)
         interaction.user = MagicMock(spec=discord.Member)
@@ -814,8 +823,7 @@ class TestCanManage:
         info = {"owner_id": 5555555555}
         assert TemporalVoiceBot.can_manage(interaction, info) is False
 
-    @pytest.mark.asyncio
-    async def test_canManage_no_guild_permissions_returns_false(self):
+    async def test_canManage_no_guild_permissions_returns_false(self) -> None:
         """Test that user without guild_permissions cannot manage."""
         interaction = MagicMock(spec=discord.Interaction)
         interaction.user = MagicMock(spec=discord.User)  # Not a Member

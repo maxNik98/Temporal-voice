@@ -18,7 +18,6 @@ from constants import (
     REGION_LABELS,
     WAITING_ROOM_PREFIX,
 )
-from healthcheck import HealthCheckServer
 from interfaces import (
     ChannelManager,
     PermissionEngine,
@@ -144,11 +143,8 @@ class TemporalVoiceBot(
         self._create_lock = asyncio.Lock()
         self._overwrite_locks: dict[int, asyncio.Lock] = {}
         self._rate_limit_bucket = RateLimitBucket(max_requests=50, per_seconds=5.0)
-        self._healthcheck: HealthCheckServer | None = None
 
     async def close(self) -> None:
-        if self._healthcheck is not None:
-            await self._healthcheck.stop()
         tasks = list(self._delete_tasks.values())
         for task in tasks:
             task.cancel()
@@ -161,10 +157,6 @@ class TemporalVoiceBot(
         self.tree.on_error = self._on_app_command_error
         self._register_commands()
         await self._sync_commands()
-        # Start healthcheck server after bot is ready
-        self._healthcheck = HealthCheckServer(bot=self, state_store=self.store)
-        await self._healthcheck.start()
-        log.info("Healthcheck server started on port %d", self._healthcheck.port)
 
     async def _sync_commands(self) -> None:
         guild_id = _int_or_none(os.getenv("GUILD_ID"))
