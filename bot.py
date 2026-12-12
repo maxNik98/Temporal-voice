@@ -11,6 +11,12 @@ from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
 
+from constants import (
+    CHAT_LABELS,
+    DEFAULT_TEMPLATE,
+    REGION_LABELS,
+    WAITING_ROOM_PREFIX,
+)
 from state import StateStore
 from views import TempControlView
 
@@ -20,7 +26,6 @@ load_dotenv(BASE_DIR / ".env")
 DATA_DIR = BASE_DIR / "data"
 STATE_FILE = DATA_DIR / "state.json"
 
-DEFAULT_TEMPLATE = "🔊 {usuario}"
 DELETE_DELAY_SECONDS = 3
 
 PERMISSIONS = discord.Permissions(
@@ -46,6 +51,23 @@ def _int_or_none(value) -> Optional[int]:
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+def _id_list(info: Optional[dict], key: str) -> list[int]:
+    raw = info.get(key) if info else None
+    if not isinstance(raw, list):
+        return []
+    ids: list[int] = []
+    for value in raw:
+        parsed = _int_or_none(value)
+        if parsed is not None:
+            ids.append(parsed)
+    return ids
+
+
+def _member_target(user_id: int) -> discord.Object:
+    """Objeto de usuario para overwrites aunque el miembro no esté en caché."""
+    return discord.Object(id=user_id, type=discord.Member)
 
 
 class TemporalVoiceBot(commands.Bot):
@@ -127,15 +149,24 @@ class TemporalVoiceBot(commands.Bot):
     async def _reconcile_temp_channels(self) -> None:
         """Limpia canales temporales que quedaron vacíos tras un reinicio."""
         for guild in list(self.guilds):
-            for channel_id in self.store.temp_ids_for_guild(guild.id):
+            for channel_id in list(self.store.temp_ids_for_guild(guild.id)):
                 channel = guild.get_channel(channel_id)
                 if not isinstance(channel, discord.VoiceChannel):
                     self.store.remove_temp(channel_id)
                     continue
-                if not channel.members:
+                info = self.store.temp_info(channel_id) or {}
+                if (
+                    info.get("waiting_room_id")
+                    and self.waiting_room(channel, info) is None
+                ):
+                    self.store.update_temp(channel_id, waiting_room_id=None)
+                if self._temp_is_empty(channel):
                     await self.delete_channel(
                         channel, "Canal temporal vacío al iniciar el bot"
                     )
+                else:
+                    # Vuelve a renderizar el panel con los botones nuevos.
+                    await self.refresh_panel(channel)
 
     # ------------------------------------------------------------------
     # Utilidades de canales
@@ -145,6 +176,15 @@ class TemporalVoiceBot(commands.Bot):
         self, channel: discord.VoiceChannel, reason: str
     ) -> None:
         self._cancel_delete(channel.id)
+        info = self.store.temp_info(channel.id)
+        waiting = self.waiting_room(channel, info)
+        if waiting is not None:
+            # Evita que el evento de borrado intente actualizar el canal principal.
+            self.store.update_temp(channel.id, waiting_room_id=None)
+            try:
+                await waiting.delete(reason="Canal temporal eliminado")
+            except discord.HTTPException:
+                pass
         try:
             await channel.delete(reason=reason)
             log.info("Canal temporal eliminado: %s (%s)", channel.name, channel.id)
@@ -166,12 +206,353 @@ class TemporalVoiceBot(commands.Bot):
                 if not isinstance(fresh, discord.VoiceChannel):
                     self.store.remove_temp(channel.id)
                     return
-                if not fresh.members:
+                if self._temp_is_empty(fresh):
                     await self.delete_channel(fresh, "Canal temporal vacío")
             finally:
                 self._delete_tasks.pop(channel.id, None)
 
         self._delete_tasks[channel.id] = asyncio.create_task(runner())
+
+    def _temp_is_empty(self, channel: discord.VoiceChannel) -> bool:
+        info = self.store.temp_info(channel.id)
+        waiting = self.waiting_room(channel, info)
+        return not channel.members and not (waiting and waiting.members)
+
+    def waiting_room(
+        self,
+        channel: discord.VoiceChannel,
+        info: Optional[dict] = None,
+    ) -> Optional[discord.VoiceChannel]:
+        info = info if info is not None else self.store.temp_info(channel.id)
+        if info is None:
+            return None
+        waiting_id = _int_or_none(info.get("waiting_room_id"))
+        if waiting_id is None:
+            return None
+        waiting = channel.guild.get_channel(waiting_id)
+        return waiting if isinstance(waiting, discord.VoiceChannel) else None
+
+    def _find_temp_by_waiting_room(
+        self, guild: discord.Guild, waiting_id: int
+    ) -> tuple[Optional[discord.VoiceChannel], dict]:
+        for channel_id in self.store.temp_ids_for_guild(guild.id):
+            info = self.store.temp_info(channel_id)
+            if info is None:
+                continue
+            if _int_or_none(info.get("waiting_room_id")) == waiting_id:
+                channel = guild.get_channel(channel_id)
+                if isinstance(channel, discord.VoiceChannel):
+                    return channel, info
+        return None, {}
+
+    def is_locked(
+        self, channel: discord.VoiceChannel, info: Optional[dict] = None
+    ) -> bool:
+        info = info if info is not None else self.store.temp_info(channel.id)
+        if info is None:
+            return False
+        locked = info.get("locked")
+        if isinstance(locked, bool):
+            return locked
+        overwrite = channel.overwrites_for(channel.guild.default_role)
+        return overwrite.connect is False
+
+    async def apply_overwrites(
+        self, channel: discord.VoiceChannel, info: Optional[dict] = None
+    ) -> None:
+        """Recalcula los permisos del canal según whitelist, blacklist y chat."""
+        info = info if info is not None else self.store.temp_info(channel.id)
+        if info is None or channel.guild.me is None:
+            return
+        guild = channel.guild
+        locked = self.is_locked(channel, info)
+        waiting = self.waiting_room(channel, info)
+        chat_mode = str(info.get("chat_mode") or "open")
+        if chat_mode not in CHAT_LABELS:
+            chat_mode = "open"
+
+        owner_id = _int_or_none(info.get("owner_id"))
+        whitelist = set(_id_list(info, "whitelist"))
+        blacklist = set(_id_list(info, "blacklist"))
+        whitelist.discard(owner_id)
+        blacklist.discard(owner_id)
+        whitelist -= blacklist
+
+        overwrites = dict(channel.overwrites)
+        managed_ids = set(whitelist) | set(blacklist)
+        if owner_id is not None:
+            managed_ids.add(owner_id)
+        for key in list(overwrites):
+            if getattr(key, "id", None) in managed_ids:
+                overwrites.pop(key)
+
+        overwrites[guild.default_role] = discord.PermissionOverwrite(
+            view_channel=True,
+            connect=not (locked or waiting is not None),
+            send_messages=chat_mode == "open",
+        )
+        overwrites[guild.me] = discord.PermissionOverwrite(
+            view_channel=True,
+            connect=True,
+            manage_channels=True,
+            manage_roles=True,
+            move_members=True,
+            send_messages=True,
+            embed_links=True,
+            read_message_history=True,
+        )
+        if owner_id is not None:
+            overwrites[_member_target(owner_id)] = discord.PermissionOverwrite(
+                view_channel=True,
+                connect=True,
+                manage_channels=True,
+                move_members=True,
+                send_messages=True,
+                read_message_history=True,
+            )
+        for user_id in whitelist:
+            overwrites[_member_target(user_id)] = discord.PermissionOverwrite(
+                view_channel=True,
+                connect=True,
+                send_messages=chat_mode != "closed",
+                read_message_history=True,
+            )
+        for user_id in blacklist:
+            overwrites[_member_target(user_id)] = discord.PermissionOverwrite(
+                view_channel=True,
+                connect=False,
+                send_messages=False,
+            )
+
+        try:
+            await channel.edit(
+                overwrites=overwrites,
+                reason="Actualizar permisos del canal temporal",
+            )
+        except discord.HTTPException as exc:
+            log.warning(
+                "No se pudieron actualizar los permisos de %s: %s", channel.id, exc
+            )
+
+        # La sala de espera también respeta la blacklist.
+        if waiting is not None:
+            waiting_overwrites = {
+                guild.default_role: discord.PermissionOverwrite(
+                    view_channel=True, connect=True, send_messages=True
+                ),
+                guild.me: discord.PermissionOverwrite(
+                    view_channel=True,
+                    connect=True,
+                    manage_channels=True,
+                    manage_roles=True,
+                    move_members=True,
+                    send_messages=True,
+                    embed_links=True,
+                    read_message_history=True,
+                ),
+            }
+            if owner_id is not None:
+                waiting_overwrites[_member_target(owner_id)] = (
+                    discord.PermissionOverwrite(
+                        view_channel=True,
+                        connect=True,
+                        manage_channels=True,
+                        move_members=True,
+                        send_messages=True,
+                        read_message_history=True,
+                    )
+                )
+            for user_id in whitelist:
+                waiting_overwrites[_member_target(user_id)] = (
+                    discord.PermissionOverwrite(
+                        view_channel=True,
+                        connect=True,
+                        send_messages=True,
+                        read_message_history=True,
+                    )
+                )
+            for user_id in blacklist:
+                waiting_overwrites[_member_target(user_id)] = (
+                    discord.PermissionOverwrite(
+                        view_channel=True,
+                        connect=False,
+                        send_messages=False,
+                    )
+                )
+            try:
+                await waiting.edit(
+                    overwrites=waiting_overwrites,
+                    reason="Actualizar permisos de la sala de espera",
+                )
+            except discord.HTTPException as exc:
+                log.warning(
+                    "No se pudieron actualizar los permisos de la sala de espera "
+                    "de %s: %s",
+                    channel.id,
+                    exc,
+                )
+
+    async def refresh_panel(self, channel: discord.VoiceChannel) -> None:
+        info = self.store.temp_info(channel.id)
+        if info is None:
+            return
+        message_id = _int_or_none(info.get("panel_message_id"))
+        if message_id is None:
+            return
+        try:
+            message = await channel.fetch_message(message_id)
+        except discord.NotFound:
+            self.store.update_temp(channel.id, panel_message_id=None)
+            return
+        except discord.HTTPException:
+            return
+        try:
+            await message.edit(
+                embed=self.panel_embed(channel), view=TempControlView(self)
+            )
+        except discord.HTTPException as exc:
+            log.debug("No se pudo actualizar el panel de %s: %s", channel.id, exc)
+
+    async def change_owner(
+        self,
+        channel: discord.VoiceChannel,
+        info: dict,
+        new_owner_id: int,
+        reason: str,
+    ) -> None:
+        guild = channel.guild
+        old_owner_id = _int_or_none(info.get("owner_id"))
+        if old_owner_id == new_owner_id:
+            return
+
+        whitelist = set(_id_list(info, "whitelist"))
+        blacklist = set(_id_list(info, "blacklist"))
+        if old_owner_id is not None:
+            target = guild.get_member(old_owner_id)
+            if target is None:
+                try:
+                    target = await guild.fetch_member(old_owner_id)
+                except discord.HTTPException:
+                    target = None
+            target = target or _member_target(old_owner_id)
+            overwrite: Optional[discord.PermissionOverwrite] = None
+            if old_owner_id in blacklist:
+                overwrite = discord.PermissionOverwrite(
+                    view_channel=True, connect=False, send_messages=False
+                )
+            elif old_owner_id in whitelist:
+                overwrite = discord.PermissionOverwrite(
+                    view_channel=True,
+                    connect=True,
+                    send_messages=True,
+                    read_message_history=True,
+                )
+            try:
+                await channel.set_permissions(
+                    target, overwrite=overwrite, reason=reason
+                )
+            except discord.HTTPException:
+                pass
+
+        self.store.update_temp(
+            channel.id, owner_id=new_owner_id, claim_allowed=False
+        )
+        fresh = self.store.temp_info(channel.id) or {}
+        await self.apply_overwrites(channel, fresh)
+        await self.refresh_panel(channel)
+
+    async def enable_waiting_room(
+        self, channel: discord.VoiceChannel, info: Optional[dict] = None
+    ) -> Optional[discord.VoiceChannel]:
+        info = info if info is not None else self.store.temp_info(channel.id)
+        if info is None or channel.guild.me is None:
+            return None
+        existing = self.waiting_room(channel, info)
+        if existing is not None:
+            return existing
+
+        owner_id = _int_or_none(info.get("owner_id"))
+        overwrites = {
+            channel.guild.default_role: discord.PermissionOverwrite(
+                view_channel=True, connect=True, send_messages=True
+            ),
+            channel.guild.me: discord.PermissionOverwrite(
+                view_channel=True,
+                connect=True,
+                manage_channels=True,
+                manage_roles=True,
+                move_members=True,
+                send_messages=True,
+                embed_links=True,
+                read_message_history=True,
+            ),
+        }
+        if owner_id is not None:
+            overwrites[_member_target(owner_id)] = discord.PermissionOverwrite(
+                view_channel=True,
+                connect=True,
+                manage_channels=True,
+                move_members=True,
+                send_messages=True,
+                read_message_history=True,
+            )
+        try:
+            waiting = await channel.guild.create_voice_channel(
+                name=f"{WAITING_ROOM_PREFIX}{channel.name}"[:100],
+                category=channel.category,
+                overwrites=overwrites,
+                reason="Sala de espera del canal temporal",
+            )
+        except discord.HTTPException as exc:
+            log.warning(
+                "No se pudo crear la sala de espera de %s: %s", channel.id, exc
+            )
+            return None
+
+        self.store.update_temp(channel.id, waiting_room_id=waiting.id)
+        fresh = self.store.temp_info(channel.id) or {}
+        await self.apply_overwrites(channel, fresh)
+        try:
+            await waiting.send(
+                "⏳ Espera aquí. El dueño del canal te admitirá cuando esté listo."
+            )
+        except discord.HTTPException:
+            pass
+        await self.refresh_panel(channel)
+        return waiting
+
+    async def disable_waiting_room(
+        self, channel: discord.VoiceChannel, info: Optional[dict] = None
+    ) -> None:
+        info = info if info is not None else self.store.temp_info(channel.id)
+        waiting = self.waiting_room(channel, info)
+        if waiting is not None:
+            self.store.update_temp(channel.id, waiting_room_id=None)
+            try:
+                await waiting.delete(reason="Sala de espera desactivada")
+            except discord.HTTPException:
+                pass
+        else:
+            self.store.update_temp(channel.id, waiting_room_id=None)
+        fresh = self.store.temp_info(channel.id) or {}
+        await self.apply_overwrites(channel, fresh)
+        await self.refresh_panel(channel)
+        if self._temp_is_empty(channel):
+            self._schedule_delete(channel)
+
+    async def rename_waiting_room(
+        self, channel: discord.VoiceChannel, name: str
+    ) -> None:
+        waiting = self.waiting_room(channel)
+        if waiting is None:
+            return
+        try:
+            await waiting.edit(
+                name=f"{WAITING_ROOM_PREFIX}{name}"[:100],
+                reason="Nombre del canal temporal actualizado",
+            )
+        except discord.HTTPException:
+            pass
 
     def _cancel_delete(self, channel_id: int) -> None:
         task = self._delete_tasks.get(channel_id)
@@ -266,6 +647,8 @@ class TemporalVoiceBot(commands.Bot):
                     connect=True,
                     manage_channels=True,
                     move_members=True,
+                    send_messages=True,
+                    read_message_history=True,
                 ),
                 guild.me: discord.PermissionOverwrite(
                     view_channel=True,
@@ -312,42 +695,79 @@ class TemporalVoiceBot(commands.Bot):
                 return
 
             try:
-                await channel.send(
+                panel = await channel.send(
                     embed=self.panel_embed(channel), view=TempControlView(self)
                 )
+                self.store.update_temp(channel.id, panel_message_id=panel.id)
             except discord.HTTPException as exc:
                 log.warning(
                     "No se pudo enviar el panel en %s: %s", channel.id, exc
                 )
 
     def panel_embed(self, channel: discord.VoiceChannel) -> discord.Embed:
-        info = self.store.temp_info(channel.id)
-        owner_id = _int_or_none(info.get("owner_id")) if info else None
-        overwrite = channel.overwrites_for(channel.guild.default_role)
-        locked = overwrite.connect is False
+        info = self.store.temp_info(channel.id) or {}
+        owner_id = _int_or_none(info.get("owner_id"))
+        locked = self.is_locked(channel, info)
+        waiting = self.waiting_room(channel, info)
+        chat_mode = str(info.get("chat_mode") or "open")
+        chat_label = CHAT_LABELS.get(chat_mode, CHAT_LABELS["open"])
+        region = str(info.get("region") or "automatic")
+        region_label = REGION_LABELS.get(region, region)
+        whitelist = _id_list(info, "whitelist")
+        blacklist = _id_list(info, "blacklist")
+        claim_allowed = bool(info.get("claim_allowed"))
+
+        if waiting is not None:
+            state = f"⏳ Sala de espera ({len(waiting.members)})"
+            color = discord.Color.orange()
+            waiting_value = waiting.mention
+        elif locked:
+            state = "🔒 Bloqueado"
+            color = discord.Color.dark_red()
+            waiting_value = "Desactivada"
+        else:
+            state = "🔓 Abierto"
+            color = discord.Color.blurple()
+            waiting_value = "Desactivada"
+
         embed = discord.Embed(
             title="🔊 Canal temporal",
             description=(
                 "Administra tu canal con los botones de abajo.\n"
-                "Cuando quede vacío, se eliminará automáticamente."
+                "Cuando quede vacío (y sin gente en la sala de espera), "
+                "se eliminará automáticamente."
             ),
-            color=discord.Color.dark_red() if locked else discord.Color.blurple(),
+            color=color,
         )
         embed.add_field(
             name="Dueño",
             value=f"<@{owner_id}>" if owner_id else "Desconocido",
             inline=True,
         )
-        embed.add_field(
-            name="Estado",
-            value="🔒 Bloqueado" if locked else "🔓 Abierto",
-            inline=True,
-        )
+        embed.add_field(name="Estado", value=state, inline=True)
         embed.add_field(
             name="Límite",
             value=str(channel.user_limit) if channel.user_limit else "Sin límite",
             inline=True,
         )
+        embed.add_field(name="Chat", value=f"💬 {chat_label}", inline=True)
+        embed.add_field(name="Región", value=f"🌍 {region_label}", inline=True)
+        embed.add_field(
+            name="Reclamo",
+            value="🔑 Permitido" if claim_allowed else "🔒 No permitido",
+            inline=True,
+        )
+        embed.add_field(
+            name="Whitelist",
+            value=f"✅ {len(whitelist)} usuario(s)",
+            inline=True,
+        )
+        embed.add_field(
+            name="Blacklist",
+            value=f"⛔ {len(blacklist)} usuario(s)",
+            inline=True,
+        )
+        embed.add_field(name="Sala de espera", value=waiting_value, inline=True)
         embed.set_footer(text=f"ID del canal: {channel.id}")
         return embed
 
@@ -373,6 +793,22 @@ class TemporalVoiceBot(commands.Bot):
 
         if after.channel is not None:
             self._cancel_delete(after.channel.id)
+            parent, parent_info = self._find_temp_by_waiting_room(
+                after.channel.guild, after.channel.id
+            )
+            if parent is not None:
+                self._cancel_delete(parent.id)
+                if before.channel != after.channel:
+                    owner_id = _int_or_none(parent_info.get("owner_id"))
+                    if owner_id != member.id:
+                        content = f"⏳ {member.mention} está en la sala de espera."
+                        if owner_id is not None:
+                            content += f" <@{owner_id}>"
+                        try:
+                            await parent.send(content)
+                        except discord.HTTPException:
+                            pass
+
             if before.channel != after.channel:
                 config = self.store.guild_config(after.channel.guild.id)
                 hub_id = (
@@ -386,14 +822,36 @@ class TemporalVoiceBot(commands.Bot):
                         await self._create_temp_channel(resolved, after.channel)
 
         if before.channel is not None and before.channel != after.channel:
+            temp: Optional[discord.VoiceChannel] = None
             if self.store.temp_info(before.channel.id) is not None:
-                if not before.channel.members:
-                    self._schedule_delete(before.channel)
+                temp = before.channel
+            else:
+                temp, _ = self._find_temp_by_waiting_room(
+                    before.channel.guild, before.channel.id
+                )
+            if temp is not None and self._temp_is_empty(temp):
+                self._schedule_delete(temp)
 
     async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel) -> None:
         self._cancel_delete(channel.id)
-        if self.store.temp_info(channel.id) is not None:
+        info = self.store.temp_info(channel.id)
+        if info is not None:
             self.store.remove_temp(channel.id)
+            waiting = self.waiting_room(channel, info)
+            if waiting is not None:
+                try:
+                    await waiting.delete(reason="Canal temporal eliminado")
+                except discord.HTTPException:
+                    pass
+        else:
+            parent, _ = self._find_temp_by_waiting_room(channel.guild, channel.id)
+            if parent is not None:
+                self.store.update_temp(parent.id, waiting_room_id=None)
+                await self.apply_overwrites(parent)
+                await self.refresh_panel(parent)
+                if self._temp_is_empty(parent):
+                    self._schedule_delete(parent)
+
         config = self.store.guild_config(channel.guild.id)
         if config is not None and _int_or_none(config.get("hub_channel_id")) == channel.id:
             self.store.clear_guild_config(channel.guild.id)
@@ -642,6 +1100,11 @@ class TemporalVoiceBot(commands.Bot):
         await interaction.response.send_message(
             embed=self.panel_embed(channel), view=TempControlView(self)
         )
+        try:
+            message = await interaction.original_response()
+        except discord.HTTPException:
+            return
+        self.store.update_temp(channel.id, panel_message_id=message.id)
 
 
 def main() -> None:

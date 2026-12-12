@@ -65,7 +65,22 @@ class StateStore:
         self.data["temp_channels"][str(channel_id)] = {
             "owner_id": owner_id,
             "guild_id": guild_id,
+            "whitelist": [],
+            "blacklist": [],
+            "locked": False,
+            "chat_mode": "open",
+            "claim_allowed": False,
+            "waiting_room_id": None,
+            "region": None,
+            "panel_message_id": None,
         }
+        self.save()
+
+    def update_temp(self, channel_id: int, **values: Any) -> None:
+        info = self.data["temp_channels"].get(str(channel_id))
+        if info is None:
+            return
+        info.update(values)
         self.save()
 
     def update_owner(self, channel_id: int, owner_id: int) -> None:

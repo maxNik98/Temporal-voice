@@ -5,10 +5,23 @@ Bot de Discord de **canales de voz temporales** estilo [tempvoice.xyz](https://t
 ## Características
 
 - Crea un canal de voz automáticamente al entrar al canal hub.
-- El dueño puede **renombrar**, cambiar el **límite de usuarios**, **bloquear/desbloquear** y **eliminar** su canal.
-- Si el dueño se va, otro miembro conectado puede **reclamar** el canal.
-- El canal se elimina automáticamente unos segundos después de quedar vacío.
-- Panel de control con botones dentro del propio canal.
+- Panel de control dentro del canal con:
+  - **Renombrar** el canal.
+  - **Límite** de usuarios.
+  - **Región** de voz (Brasil, Europa, EE. UU., etc.).
+  - **Privacidad**: bloquear o abrir la entrada.
+  - **Chat**: abierto para todos, solo whitelist o cerrado.
+  - **Sala de espera**: crea un canal de espera y cierra el principal; el dueño admite a quien quiera.
+  - **Whitelist** y **blacklist** por usuario.
+  - **Invitar** por DM a gente que no está en el canal, incluso si es privado.
+  - **Expulsar** gente del canal.
+  - **Desbloquear** a usuarios de la blacklist.
+  - **Reclamar** el canal solo si el dueño original lo permite.
+  - **Permitir reclamo**: activa o desactiva esa opción.
+  - **Transferir** el canal a otro miembro conectado.
+  - **Eliminar** el canal temporal.
+- Si el dueño se va, otro miembro conectado puede **reclamar** el canal (solo con permiso).
+- El canal se elimina automáticamente cuando quedan vacíos tanto el canal principal como la sala de espera.
 - Configuración por servidor con `/setup`, guardada en `data/state.json`.
 
 ## Requisitos
@@ -96,6 +109,36 @@ Todos los parámetros son opcionales.
 
 La plantilla por defecto es `🔊 {usuario}`. Puedes cambiarla en `/setup` con el parámetro `plantilla`, por ejemplo `Sala de {usuario}`.
 
+### Controles del panel
+
+| Botón | Qué hace |
+| --- | --- |
+| ✏️ Renombrar | Cambia el nombre del canal y de su sala de espera. |
+| 👥 Límite | Cambia el número máximo de usuarios (0 = sin límite). |
+| 🌍 Región | Cambia la región de voz del canal. |
+| 💬 Chat | Alterna entre chat abierto, solo whitelist y cerrado. |
+| ⏳ Sala de espera | Crea un canal de espera y cierra el principal; al volver a pulsarlo puedes admitir gente. |
+| 🔒 Privacidad | Bloquea o abre el canal. |
+| ✅ Whitelist | Permite entrar a usuarios aunque el canal esté privado. |
+| ⛔ Blacklist | Bloquea y expulsa a usuarios del canal y de la sala de espera. |
+| 📨 Invitar | Da acceso a alguien y le envía un DM con el enlace. |
+| 👢 Expulsar | Desconecta a un miembro del canal. |
+| 🧹 Desbloquear | Quita a alguien de la blacklist. |
+| 🙋 Reclamar | Pide ser dueño si el dueño se fue y lo permitió. |
+| 🔑 Permitir reclamo | Activa o desactiva que otros puedan reclamar el canal. |
+| 👑 Transferir | Pasa el canal a otro miembro conectado. |
+| 🗑️ Eliminar | Borra el canal temporal y su sala de espera. |
+
+Los paneles creados antes de esta actualización no muestran los botones nuevos hasta que ejecutes `/panel` dentro del canal temporal.
+
+### Sala de espera
+
+1. Pulsa **⏳ Sala de espera** y después **⏳ Sala de espera** otra vez para abrir la lista de personas.
+2. El canal principal se cierra a `@everyone`; solo el dueño, la whitelist y los invitados pueden entrar.
+3. Cuando alguien entra a la sala de espera, el bot avisa en el chat del canal principal.
+4. Desde el panel de la sala de espera puedes **admitir** a una persona o a todas. Al admitirlas pasan a la whitelist y se mueven al canal principal.
+5. Si desactivas la sala de espera, el canal principal vuelve a abrirse (salvo que esté bloqueado).
+
 ## 4. Hosting
 
 El bot necesita un proceso que se mantenga encendido (no sirve un hosting web estático). En el panel del hosting:
@@ -122,6 +165,8 @@ docker run -e DISCORD_TOKEN=tu_token temporal-voice
    - **Startup command:** `python bot.py` (si falla, `python3 bot.py`)
    - **Additional Python Packages:** `discord.py python-dotenv` (si el panel no instala `requirements.txt` solo)
    - **Environment Variables:**
+     - `PY_FILE` = `bot.py`
+     - `REQUIREMENTS_FILE` = `requirements.txt`
      - `DISCORD_TOKEN` = el token de tu bot
      - `GUILD_ID` = el ID de tu servidor (opcional)
 6. Abre la **Console** y pulsa **Start**.
@@ -143,6 +188,7 @@ La configuración se guarda en `data/state.json`, que está en `.gitignore`. Si 
 bot.py            # Eventos, comandos y lógica principal
 state.py          # Configuración persistente en JSON
 views.py          # Botones, modales y panel de control
+constants.py      # Plantillas, regiones y textos del panel
 requirements.txt
 Dockerfile
 Procfile

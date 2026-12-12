@@ -5,18 +5,116 @@ from typing import TYPE_CHECKING, Optional
 
 import discord
 
+from constants import CHAT_LABELS, REGION_LABELS
+
 if TYPE_CHECKING:
     from bot import TemporalVoiceBot
 
 log = logging.getLogger("temporal_voice.views")
 
 
-OWNER_PERMISSIONS = discord.PermissionOverwrite(
+WHITELIST_OVERWRITE = discord.PermissionOverwrite(
     view_channel=True,
     connect=True,
-    manage_channels=True,
-    move_members=True,
+    send_messages=True,
+    read_message_history=True,
 )
+
+BLACKLIST_OVERWRITE = discord.PermissionOverwrite(
+    view_channel=True,
+    connect=False,
+    send_messages=False,
+)
+
+
+def _int_or_none(value) -> Optional[int]:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _ids(info: Optional[dict], key: str) -> list[int]:
+    raw = info.get(key) if info else None
+    if not isinstance(raw, list):
+        return []
+    result: list[int] = []
+    for value in raw:
+        parsed = _int_or_none(value)
+        if parsed is not None:
+            result.append(parsed)
+    return result
+
+
+def _member_target(user_id: int) -> discord.Object:
+    """Objeto de usuario para overwrites aunque el miembro no esté en caché."""
+    return discord.Object(id=user_id, type=discord.Member)
+
+
+async def _member_from_user(
+    interaction: discord.Interaction, user: discord.User
+) -> Optional[discord.Member]:
+    return await _member_from_id(interaction, user.id)
+
+
+async def _member_from_id(
+    interaction: discord.Interaction, member_id: int
+) -> Optional[discord.Member]:
+    guild = interaction.guild
+    if guild is None:
+        return None
+    member = guild.get_member(member_id)
+    if member is not None:
+        return member
+    try:
+        return await guild.fetch_member(member_id)
+    except discord.HTTPException:
+        return None
+
+
+async def _admit_members(
+    bot: "TemporalVoiceBot",
+    channel: discord.VoiceChannel,
+    member_ids: list[int],
+    interaction: discord.Interaction,
+) -> list[discord.Member]:
+    info = bot.store.temp_info(channel.id) or {}
+    whitelist = set(_ids(info, "whitelist"))
+    blacklist = set(_ids(info, "blacklist"))
+    waiting = bot.waiting_room(channel, info)
+    if waiting is None or interaction.guild is None:
+        return []
+
+    candidates: list[discord.Member] = []
+    for member_id in member_ids:
+        if not any(member.id == member_id for member in waiting.members):
+            continue
+        member = await _member_from_id(interaction, member_id)
+        if member is None:
+            continue
+        whitelist.add(member_id)
+        blacklist.discard(member_id)
+        candidates.append(member)
+
+    if candidates:
+        bot.store.update_temp(
+            channel.id,
+            whitelist=sorted(whitelist),
+            blacklist=sorted(blacklist),
+        )
+        # Primero damos permiso y luego movemos, para que Discord no rechace
+        # el movimiento de alguien que aún no podía entrar al canal.
+        await bot.apply_overwrites(channel)
+        await bot.refresh_panel(channel)
+
+    admitted: list[discord.Member] = []
+    for member in candidates:
+        try:
+            await member.move_to(channel, reason="Admitido desde la sala de espera")
+            admitted.append(member)
+        except discord.HTTPException:
+            pass
+    return admitted
 
 
 class RenameModal(discord.ui.Modal, title="Renombrar canal"):
@@ -27,12 +125,20 @@ class RenameModal(discord.ui.Modal, title="Renombrar canal"):
         placeholder="Ej: Sala de Max",
     )
 
-    def __init__(self, channel: discord.VoiceChannel) -> None:
+    def __init__(self, bot: "TemporalVoiceBot", channel: discord.VoiceChannel) -> None:
         super().__init__()
+        self.bot = bot
         self.channel = channel
         self.name.default = channel.name
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
+        info = self.bot.store.temp_info(self.channel.id) or {}
+        if not self.bot.can_manage(interaction, info):
+            await interaction.response.send_message(
+                "Solo el dueño del canal (o un administrador) puede renombrarlo.",
+                ephemeral=True,
+            )
+            return
         name = str(self.name.value).strip()
         if len(name) < 2:
             await interaction.response.send_message(
@@ -49,6 +155,8 @@ class RenameModal(discord.ui.Modal, title="Renombrar canal"):
                 "No pude renombrar el canal. Revisa mis permisos.", ephemeral=True
             )
             return
+        await self.bot.rename_waiting_room(self.channel, name)
+        await self.bot.refresh_panel(self.channel)
         await interaction.response.send_message(
             "✏️ Nombre actualizado.", ephemeral=True
         )
@@ -66,15 +174,20 @@ class LimitModal(discord.ui.Modal, title="Límite de usuarios"):
         self,
         bot: "TemporalVoiceBot",
         channel: discord.VoiceChannel,
-        panel_message: Optional[discord.Message] = None,
     ) -> None:
         super().__init__()
         self.bot = bot
         self.channel = channel
-        self.panel_message = panel_message
         self.value.default = str(channel.user_limit or 0)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
+        info = self.bot.store.temp_info(self.channel.id) or {}
+        if not self.bot.can_manage(interaction, info):
+            await interaction.response.send_message(
+                "Solo el dueño del canal (o un administrador) puede cambiar el límite.",
+                ephemeral=True,
+            )
+            return
         raw = str(self.value.value).strip()
         if not raw.isdigit():
             await interaction.response.send_message(
@@ -97,11 +210,7 @@ class LimitModal(discord.ui.Modal, title="Límite de usuarios"):
                 "No pude cambiar el límite del canal.", ephemeral=True
             )
             return
-        if self.panel_message is not None:
-            try:
-                await self.panel_message.edit(embed=self.bot.panel_embed(self.channel))
-            except discord.HTTPException:
-                pass
+        await self.bot.refresh_panel(self.channel)
         await interaction.response.send_message(
             f"👥 Límite actualizado a {limit if limit else 'sin límite'}.",
             ephemeral=True,
@@ -173,6 +282,7 @@ class TempControlView(discord.ui.View):
         emoji="✏️",
         style=discord.ButtonStyle.primary,
         custom_id="tv:rename",
+        row=0,
     )
     async def rename(
         self, interaction: discord.Interaction, button: discord.ui.Button
@@ -181,13 +291,14 @@ class TempControlView(discord.ui.View):
         if resolved is None:
             return
         channel, _ = resolved
-        await interaction.response.send_modal(RenameModal(channel))
+        await interaction.response.send_modal(RenameModal(self.bot, channel))
 
     @discord.ui.button(
         label="Límite",
         emoji="👥",
         style=discord.ButtonStyle.primary,
         custom_id="tv:limit",
+        row=0,
     )
     async def limit(
         self, interaction: discord.Interaction, button: discord.ui.Button
@@ -196,8 +307,97 @@ class TempControlView(discord.ui.View):
         if resolved is None:
             return
         channel, _ = resolved
-        await interaction.response.send_modal(
-            LimitModal(self.bot, channel, interaction.message)
+        await interaction.response.send_modal(LimitModal(self.bot, channel))
+
+    @discord.ui.button(
+        label="Región",
+        emoji="🌍",
+        style=discord.ButtonStyle.secondary,
+        custom_id="tv:region",
+        row=0,
+    )
+    async def region(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        resolved = await self._resolve(interaction)
+        if resolved is None:
+            return
+        channel, _ = resolved
+        await interaction.response.send_message(
+            "Elige la región de voz del canal. **Automática** deja que Discord "
+            "elija la mejor.",
+            view=RegionView(self.bot, channel),
+            ephemeral=True,
+        )
+
+    @discord.ui.button(
+        label="Chat",
+        emoji="💬",
+        style=discord.ButtonStyle.secondary,
+        custom_id="tv:chat",
+        row=0,
+    )
+    async def chat(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        resolved = await self._resolve(interaction)
+        if resolved is None:
+            return
+        channel, _ = resolved
+        info = self.bot.store.temp_info(channel.id) or {}
+        current = str(info.get("chat_mode") or "open")
+        order = ["open", "whitelist", "closed"]
+        try:
+            index = order.index(current)
+        except ValueError:
+            index = 0
+        new_mode = order[(index + 1) % len(order)]
+
+        await interaction.response.defer(ephemeral=True)
+        self.bot.store.update_temp(channel.id, chat_mode=new_mode)
+        await self.bot.apply_overwrites(channel)
+        await self.bot.refresh_panel(channel)
+        await interaction.followup.send(
+            f"💬 Chat: **{CHAT_LABELS[new_mode]}**.",
+            ephemeral=True,
+        )
+
+    @discord.ui.button(
+        label="Sala de espera",
+        emoji="⏳",
+        style=discord.ButtonStyle.secondary,
+        custom_id="tv:waiting",
+        row=0,
+    )
+    async def waiting(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        resolved = await self._resolve(interaction)
+        if resolved is None:
+            return
+        channel, _ = resolved
+        await interaction.response.defer(ephemeral=True)
+        info = self.bot.store.temp_info(channel.id) or {}
+        waiting = self.bot.waiting_room(channel, info)
+        if waiting is None:
+            waiting = await self.bot.enable_waiting_room(channel, info)
+            if waiting is None:
+                await interaction.followup.send(
+                    "No pude crear la sala de espera. Revisa mis permisos.",
+                    ephemeral=True,
+                )
+                return
+            await interaction.followup.send(
+                f"⏳ Sala de espera activada en {waiting.mention}. El canal "
+                "principal quedó cerrado para quien no esté en la whitelist. "
+                "Vuelve a pulsar **Sala de espera** para admitir gente.",
+                ephemeral=True,
+            )
+            return
+        await interaction.followup.send(
+            f"⏳ Sala de espera activa con **{len(waiting.members)}** persona(s).",
+            view=WaitingRoomView(self.bot, channel),
+            ephemeral=True,
         )
 
     @discord.ui.button(
@@ -205,6 +405,7 @@ class TempControlView(discord.ui.View):
         emoji="🔒",
         style=discord.ButtonStyle.secondary,
         custom_id="tv:lock",
+        row=1,
     )
     async def lock(
         self, interaction: discord.Interaction, button: discord.ui.Button
@@ -214,36 +415,149 @@ class TempControlView(discord.ui.View):
             return
         channel, _ = resolved
         await interaction.response.defer(ephemeral=True)
-
-        overwrite = channel.overwrites_for(channel.guild.default_role)
-        was_locked = overwrite.connect is False
-        overwrite.connect = True if was_locked else False
-        try:
-            await channel.set_permissions(
-                channel.guild.default_role,
-                overwrite=overwrite,
-                reason="Privacidad del canal temporal",
-            )
-        except discord.HTTPException as exc:
-            log.warning("No se pudo cambiar la privacidad de %s: %s", channel.id, exc)
+        info = self.bot.store.temp_info(channel.id) or {}
+        waiting = self.bot.waiting_room(channel, info)
+        if waiting is not None:
+            await self.bot.disable_waiting_room(channel, info)
+            self.bot.store.update_temp(channel.id, locked=False)
+            await self.bot.apply_overwrites(channel)
+            await self.bot.refresh_panel(channel)
             await interaction.followup.send(
-                "No pude cambiar la privacidad. Revisa mis permisos.", ephemeral=True
+                "⏳ Sala de espera desactivada y canal abierto.", ephemeral=True
             )
             return
+        new_locked = not self.bot.is_locked(channel, info)
+        self.bot.store.update_temp(channel.id, locked=new_locked)
+        await self.bot.apply_overwrites(channel)
+        await self.bot.refresh_panel(channel)
+        await interaction.followup.send(
+            "🔒 Canal bloqueado." if new_locked else "🔓 Canal abierto.",
+            ephemeral=True,
+        )
 
-        if interaction.message is not None:
-            try:
-                await interaction.message.edit(embed=self.bot.panel_embed(channel))
-            except discord.HTTPException:
-                pass
-        message = "🔓 Canal abierto de nuevo." if was_locked else "🔒 Canal bloqueado."
-        await interaction.followup.send(message, ephemeral=True)
+    @discord.ui.button(
+        label="Whitelist",
+        emoji="✅",
+        style=discord.ButtonStyle.success,
+        custom_id="tv:whitelist",
+        row=1,
+    )
+    async def whitelist(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        resolved = await self._resolve(interaction)
+        if resolved is None:
+            return
+        channel, _ = resolved
+        await interaction.response.send_message(
+            "Gestiona quién puede entrar aunque el canal esté bloqueado.",
+            view=WhitelistView(self.bot, channel),
+            ephemeral=True,
+        )
+
+    @discord.ui.button(
+        label="Blacklist",
+        emoji="⛔",
+        style=discord.ButtonStyle.danger,
+        custom_id="tv:blacklist",
+        row=1,
+    )
+    async def blacklist(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        resolved = await self._resolve(interaction)
+        if resolved is None:
+            return
+        channel, _ = resolved
+        await interaction.response.send_message(
+            "Bloquea o desbloquea personas de este canal temporal.",
+            view=BlacklistView(self.bot, channel),
+            ephemeral=True,
+        )
+
+    @discord.ui.button(
+        label="Invitar",
+        emoji="📨",
+        style=discord.ButtonStyle.primary,
+        custom_id="tv:invite",
+        row=1,
+    )
+    async def invite(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        resolved = await self._resolve(interaction)
+        if resolved is None:
+            return
+        channel, _ = resolved
+        await interaction.response.send_message(
+            "Invita a alguien aunque el canal esté privado. Se le enviará un DM "
+            "con el enlace y podrá entrar.",
+            view=InviteView(self.bot, channel),
+            ephemeral=True,
+        )
+
+    @discord.ui.button(
+        label="Expulsar",
+        emoji="👢",
+        style=discord.ButtonStyle.danger,
+        custom_id="tv:kick",
+        row=1,
+    )
+    async def kick(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        resolved = await self._resolve(interaction)
+        if resolved is None:
+            return
+        channel, info = resolved
+        owner_id = _int_or_none(info.get("owner_id"))
+        candidates = [
+            member
+            for member in channel.members
+            if not member.bot and member.id != owner_id
+        ]
+        if not candidates:
+            await interaction.response.send_message(
+                "No hay nadie más conectado al canal.", ephemeral=True
+            )
+            return
+        await interaction.response.send_message(
+            "Elige a quién quieres expulsar del canal.",
+            view=KickView(self.bot, channel),
+            ephemeral=True,
+        )
+
+    @discord.ui.button(
+        label="Desbloquear",
+        emoji="🧹",
+        style=discord.ButtonStyle.secondary,
+        custom_id="tv:unblock",
+        row=2,
+    )
+    async def unblock(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        resolved = await self._resolve(interaction)
+        if resolved is None:
+            return
+        channel, info = resolved
+        if not _ids(info, "blacklist"):
+            await interaction.response.send_message(
+                "No hay nadie bloqueado en este canal.", ephemeral=True
+            )
+            return
+        await interaction.response.send_message(
+            "Elige a quién quieres desbloquear.",
+            view=UnblockView(self.bot, channel),
+            ephemeral=True,
+        )
 
     @discord.ui.button(
         label="Reclamar",
         emoji="🙋",
         style=discord.ButtonStyle.secondary,
         custom_id="tv:claim",
+        row=2,
     )
     async def claim(
         self, interaction: discord.Interaction, button: discord.ui.Button
@@ -260,56 +574,50 @@ class TempControlView(discord.ui.View):
                 "Este canal ya no está registrado como temporal.", ephemeral=True
             )
             return
-        try:
-            owner_id = int(info.get("owner_id", 0))
-        except (TypeError, ValueError):
-            owner_id = 0
 
+        owner_id = _int_or_none(info.get("owner_id"))
         if interaction.user.id == owner_id:
             await interaction.response.send_message(
                 "Ya eres el dueño de este canal.", ephemeral=True
             )
             return
-        member_ids = {member.id for member in channel.members}
-        if owner_id in member_ids:
+        if not bool(info.get("claim_allowed")):
             await interaction.response.send_message(
-                "El dueño sigue en el canal, no puedes reclamarlo.", ephemeral=True
+                "El dueño original no ha permitido reclamar este canal.",
+                ephemeral=True,
             )
             return
-        if interaction.user.id not in member_ids:
+
+        waiting = self.bot.waiting_room(channel, info)
+        members = {member.id for member in channel.members}
+        waiting_members = (
+            {member.id for member in waiting.members} if waiting is not None else set()
+        )
+        if owner_id in members or owner_id in waiting_members:
             await interaction.response.send_message(
-                "Debes estar conectado al canal para reclamarlo.", ephemeral=True
+                "El dueño sigue en el canal o en la sala de espera.",
+                ephemeral=True,
+            )
+            return
+        if interaction.user.id not in members | waiting_members:
+            await interaction.response.send_message(
+                "Debes estar en el canal o en su sala de espera para reclamarlo.",
+                ephemeral=True,
             )
             return
 
         await interaction.response.defer(ephemeral=True)
-        old_owner = channel.guild.get_member(owner_id)
-        if old_owner is not None:
+        await self.bot.change_owner(
+            channel,
+            info,
+            interaction.user.id,
+            reason=f"Reclamado por {interaction.user}",
+        )
+        if interaction.user.id in waiting_members:
             try:
-                await channel.set_permissions(
-                    old_owner,
-                    overwrite=None,
-                    reason="Cambio de dueño del canal temporal",
+                await interaction.user.move_to(
+                    channel, reason="Reclamar el canal temporal"
                 )
-            except (discord.HTTPException, TypeError):
-                pass
-        try:
-            await channel.set_permissions(
-                interaction.user,
-                overwrite=OWNER_PERMISSIONS,
-                reason="Nuevo dueño del canal temporal",
-            )
-        except discord.HTTPException as exc:
-            log.warning("No se pudo asignar dueño en %s: %s", channel.id, exc)
-            await interaction.followup.send(
-                "No pude asignarte como dueño. Revisa mis permisos.", ephemeral=True
-            )
-            return
-
-        self.bot.store.update_owner(channel.id, interaction.user.id)
-        if interaction.message is not None:
-            try:
-                await interaction.message.edit(embed=self.bot.panel_embed(channel))
             except discord.HTTPException:
                 pass
         await interaction.followup.send(
@@ -317,10 +625,69 @@ class TempControlView(discord.ui.View):
         )
 
     @discord.ui.button(
+        label="Permitir reclamo",
+        emoji="🔑",
+        style=discord.ButtonStyle.secondary,
+        custom_id="tv:claimtoggle",
+        row=2,
+    )
+    async def claim_toggle(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        resolved = await self._resolve(interaction)
+        if resolved is None:
+            return
+        channel, _ = resolved
+        await interaction.response.defer(ephemeral=True)
+        info = self.bot.store.temp_info(channel.id) or {}
+        new_value = not bool(info.get("claim_allowed"))
+        self.bot.store.update_temp(channel.id, claim_allowed=new_value)
+        await self.bot.refresh_panel(channel)
+        await interaction.followup.send(
+            "🔑 Reclamo permitido: si te vas, alguien del canal puede reclamarlo."
+            if new_value
+            else "🔒 Reclamo desactivado: nadie podrá quitarte el canal.",
+            ephemeral=True,
+        )
+
+    @discord.ui.button(
+        label="Transferir",
+        emoji="👑",
+        style=discord.ButtonStyle.primary,
+        custom_id="tv:transfer",
+        row=2,
+    )
+    async def transfer(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        resolved = await self._resolve(interaction)
+        if resolved is None:
+            return
+        channel, info = resolved
+        owner_id = _int_or_none(info.get("owner_id"))
+        candidates = [
+            member
+            for member in channel.members
+            if not member.bot and member.id != owner_id
+        ]
+        if not candidates:
+            await interaction.response.send_message(
+                "No hay otros miembros conectados a los que transferir.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.send_message(
+            "Elige al nuevo dueño del canal.",
+            view=TransferView(self.bot, channel),
+            ephemeral=True,
+        )
+
+    @discord.ui.button(
         label="Eliminar",
         emoji="🗑️",
         style=discord.ButtonStyle.danger,
         custom_id="tv:delete",
+        row=2,
     )
     async def delete(
         self, interaction: discord.Interaction, button: discord.ui.Button
@@ -334,3 +701,588 @@ class TempControlView(discord.ui.View):
             view=ConfirmDeleteView(self.bot, channel),
             ephemeral=True,
         )
+
+
+class RegionView(discord.ui.View):
+    def __init__(self, bot: "TemporalVoiceBot", channel: discord.VoiceChannel) -> None:
+        super().__init__(timeout=120)
+        self.bot = bot
+        self.channel = channel
+        info = bot.store.temp_info(channel.id) or {}
+        current = str(info.get("region") or "automatic")
+        self.children[0].placeholder = f"Región actual: {REGION_LABELS.get(current, current)}"
+
+    @discord.ui.select(
+        placeholder="Elige la región de voz",
+        options=[
+            discord.SelectOption(label=label, value=value)
+            for value, label in REGION_LABELS.items()
+        ],
+    )
+    async def region(
+        self, interaction: discord.Interaction, select: discord.ui.Select
+    ) -> None:
+        value = str(select.values[0])
+        await interaction.response.defer(ephemeral=True)
+        try:
+            await self.channel.edit(
+                rtc_region=None if value == "automatic" else value,
+                reason=f"Región cambiada por {interaction.user}",
+            )
+        except discord.HTTPException as exc:
+            log.warning(
+                "No se pudo cambiar la región de %s: %s", self.channel.id, exc
+            )
+            await interaction.followup.send(
+                "No pude cambiar la región. Discord puede no admitir esa región "
+                "en este servidor.",
+                ephemeral=True,
+            )
+            return
+        self.bot.store.update_temp(
+            self.channel.id, region=None if value == "automatic" else value
+        )
+        await self.bot.refresh_panel(self.channel)
+        await interaction.followup.send(
+            f"🌍 Región actualizada a **{REGION_LABELS.get(value, value)}**.",
+            ephemeral=True,
+        )
+        self.stop()
+
+
+class WhitelistView(discord.ui.View):
+    def __init__(self, bot: "TemporalVoiceBot", channel: discord.VoiceChannel) -> None:
+        super().__init__(timeout=180)
+        self.bot = bot
+        self.channel = channel
+
+    @discord.ui.select(
+        cls=discord.ui.UserSelect,
+        placeholder="➕ Agregar a la whitelist",
+        min_values=1,
+        max_values=10,
+    )
+    async def add(
+        self, interaction: discord.Interaction, select: discord.ui.UserSelect
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+        info = self.bot.store.temp_info(self.channel.id) or {}
+        owner_id = _int_or_none(info.get("owner_id"))
+        whitelist = set(_ids(info, "whitelist"))
+        blacklist = set(_ids(info, "blacklist"))
+        waiting = self.bot.waiting_room(self.channel, info)
+        added: list[str] = []
+        to_move: list[discord.Member] = []
+        for user in select.values:
+            member = await _member_from_user(interaction, user)
+            if member is None or member.id == owner_id:
+                continue
+            blacklist.discard(member.id)
+            whitelist.add(member.id)
+            added.append(member.mention)
+            if waiting is not None and any(
+                current.id == member.id for current in waiting.members
+            ):
+                to_move.append(member)
+        if not added:
+            await interaction.followup.send(
+                "No se agregó a nadie.", ephemeral=True
+            )
+            return
+        self.bot.store.update_temp(
+            self.channel.id,
+            whitelist=sorted(whitelist),
+            blacklist=sorted(blacklist),
+        )
+        await self.bot.apply_overwrites(self.channel)
+        await self.bot.refresh_panel(self.channel)
+        moved: list[str] = []
+        for member in to_move:
+            try:
+                await member.move_to(
+                    self.channel, reason="Admitido desde la sala de espera"
+                )
+                moved.append(member.mention)
+            except discord.HTTPException:
+                pass
+        message = "✅ Whitelist: " + ", ".join(added)
+        if moved:
+            message += "\n⏳ Admitidos: " + ", ".join(moved)
+        await interaction.followup.send(message, ephemeral=True)
+
+    @discord.ui.select(
+        cls=discord.ui.UserSelect,
+        placeholder="➖ Quitar de la whitelist",
+        min_values=1,
+        max_values=10,
+    )
+    async def remove(
+        self, interaction: discord.Interaction, select: discord.ui.UserSelect
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+        info = self.bot.store.temp_info(self.channel.id) or {}
+        whitelist = set(_ids(info, "whitelist"))
+        blacklist = set(_ids(info, "blacklist"))
+        removed: list[str] = []
+        for user in select.values:
+            if user.id not in whitelist:
+                continue
+            whitelist.discard(user.id)
+            removed.append(f"<@{user.id}>")
+            target = await _member_from_id(interaction, user.id) or _member_target(
+                user.id
+            )
+            overwrite = BLACKLIST_OVERWRITE if user.id in blacklist else None
+            try:
+                await self.channel.set_permissions(
+                    target, overwrite=overwrite, reason="Quitado de la whitelist"
+                )
+            except discord.HTTPException:
+                pass
+        if not removed:
+            await interaction.followup.send(
+                "Ninguno de los seleccionados estaba en la whitelist.",
+                ephemeral=True,
+            )
+            return
+        self.bot.store.update_temp(
+            self.channel.id,
+            whitelist=sorted(whitelist),
+            blacklist=sorted(blacklist),
+        )
+        await self.bot.apply_overwrites(self.channel)
+        await self.bot.refresh_panel(self.channel)
+        await interaction.followup.send(
+            "➖ Quitados de la whitelist: " + ", ".join(removed),
+            ephemeral=True,
+        )
+
+
+class BlacklistView(discord.ui.View):
+    def __init__(self, bot: "TemporalVoiceBot", channel: discord.VoiceChannel) -> None:
+        super().__init__(timeout=180)
+        self.bot = bot
+        self.channel = channel
+
+    @discord.ui.select(
+        cls=discord.ui.UserSelect,
+        placeholder="⛔ Bloquear a alguien",
+        min_values=1,
+        max_values=10,
+    )
+    async def add(
+        self, interaction: discord.Interaction, select: discord.ui.UserSelect
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+        info = self.bot.store.temp_info(self.channel.id) or {}
+        owner_id = _int_or_none(info.get("owner_id"))
+        whitelist = set(_ids(info, "whitelist"))
+        blacklist = set(_ids(info, "blacklist"))
+        waiting = self.bot.waiting_room(self.channel, info)
+        blocked: list[str] = []
+        for user in select.values:
+            member = await _member_from_user(interaction, user)
+            if member is None or member.id == owner_id:
+                continue
+            whitelist.discard(member.id)
+            blacklist.add(member.id)
+            blocked.append(member.mention)
+            if any(current.id == member.id for current in self.channel.members):
+                try:
+                    await member.move_to(None, reason="Bloqueado del canal temporal")
+                except discord.HTTPException:
+                    pass
+            if waiting is not None and any(
+                current.id == member.id for current in waiting.members
+            ):
+                try:
+                    await member.move_to(None, reason="Bloqueado del canal temporal")
+                except discord.HTTPException:
+                    pass
+        if not blocked:
+            await interaction.followup.send(
+                "No se bloqueó a nadie.", ephemeral=True
+            )
+            return
+        self.bot.store.update_temp(
+            self.channel.id,
+            whitelist=sorted(whitelist),
+            blacklist=sorted(blacklist),
+        )
+        await self.bot.apply_overwrites(self.channel)
+        await self.bot.refresh_panel(self.channel)
+        await interaction.followup.send(
+            "⛔ Bloqueados: " + ", ".join(blocked), ephemeral=True
+        )
+
+    @discord.ui.select(
+        cls=discord.ui.UserSelect,
+        placeholder="➖ Quitar de la blacklist",
+        min_values=1,
+        max_values=10,
+    )
+    async def remove(
+        self, interaction: discord.Interaction, select: discord.ui.UserSelect
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+        info = self.bot.store.temp_info(self.channel.id) or {}
+        whitelist = set(_ids(info, "whitelist"))
+        blacklist = set(_ids(info, "blacklist"))
+        removed: list[str] = []
+        for user in select.values:
+            if user.id not in blacklist:
+                continue
+            blacklist.discard(user.id)
+            removed.append(f"<@{user.id}>")
+            target = await _member_from_id(interaction, user.id) or _member_target(
+                user.id
+            )
+            overwrite = WHITELIST_OVERWRITE if user.id in whitelist else None
+            try:
+                await self.channel.set_permissions(
+                    target, overwrite=overwrite, reason="Quitado de la blacklist"
+                )
+            except discord.HTTPException:
+                pass
+        if not removed:
+            await interaction.followup.send(
+                "Ninguno de los seleccionados estaba bloqueado.", ephemeral=True
+            )
+            return
+        self.bot.store.update_temp(
+            self.channel.id,
+            whitelist=sorted(whitelist),
+            blacklist=sorted(blacklist),
+        )
+        await self.bot.apply_overwrites(self.channel)
+        await self.bot.refresh_panel(self.channel)
+        await interaction.followup.send(
+            "✅ Desbloqueados: " + ", ".join(removed), ephemeral=True
+        )
+
+
+class InviteView(discord.ui.View):
+    def __init__(self, bot: "TemporalVoiceBot", channel: discord.VoiceChannel) -> None:
+        super().__init__(timeout=180)
+        self.bot = bot
+        self.channel = channel
+
+    @discord.ui.select(
+        cls=discord.ui.UserSelect,
+        placeholder="📨 Elegir a quién invitar",
+        min_values=1,
+        max_values=5,
+    )
+    async def invite(
+        self, interaction: discord.Interaction, select: discord.ui.UserSelect
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+        info = self.bot.store.temp_info(self.channel.id) or {}
+        owner_id = _int_or_none(info.get("owner_id"))
+        whitelist = set(_ids(info, "whitelist"))
+        blacklist = set(_ids(info, "blacklist"))
+        waiting = self.bot.waiting_room(self.channel, info)
+        invited: list[discord.Member] = []
+        skipped: list[str] = []
+        dm_failed: list[str] = []
+        for user in select.values:
+            member = await _member_from_user(interaction, user)
+            if member is None or member.id == owner_id:
+                continue
+            if any(current.id == member.id for current in self.channel.members):
+                skipped.append(f"{member.mention} ya está dentro")
+                continue
+            whitelist.add(member.id)
+            blacklist.discard(member.id)
+            invited.append(member)
+
+        if not invited:
+            await interaction.followup.send(
+                "No se invitó a nadie." + ("\n" + "\n".join(skipped) if skipped else ""),
+                ephemeral=True,
+            )
+            return
+
+        self.bot.store.update_temp(
+            self.channel.id,
+            whitelist=sorted(whitelist),
+            blacklist=sorted(blacklist),
+        )
+        await self.bot.apply_overwrites(self.channel)
+        await self.bot.refresh_panel(self.channel)
+
+        for member in invited:
+            if waiting is not None and any(
+                current.id == member.id for current in waiting.members
+            ):
+                try:
+                    await member.move_to(
+                        self.channel, reason="Invitado al canal temporal"
+                    )
+                except discord.HTTPException:
+                    pass
+            try:
+                await member.send(
+                    f"📨 Te invitaron al canal de voz **{self.channel.name}** "
+                    f"en **{self.channel.guild.name}**.\n{self.channel.jump_url}"
+                )
+            except discord.HTTPException:
+                dm_failed.append(member.mention)
+
+        message = "📨 Invitados: " + ", ".join(member.mention for member in invited)
+        if skipped:
+            message += "\n" + "\n".join(skipped)
+        if dm_failed:
+            message += "\nNo pude enviar DM a " + ", ".join(dm_failed) + " (ya tienen acceso)."
+        await interaction.followup.send(message, ephemeral=True)
+
+
+class KickView(discord.ui.View):
+    def __init__(self, bot: "TemporalVoiceBot", channel: discord.VoiceChannel) -> None:
+        super().__init__(timeout=120)
+        self.bot = bot
+        self.channel = channel
+
+    @discord.ui.select(
+        cls=discord.ui.UserSelect,
+        placeholder="👢 Elegir a quién expulsar",
+        min_values=1,
+        max_values=10,
+    )
+    async def kick(
+        self, interaction: discord.Interaction, select: discord.ui.UserSelect
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+        info = self.bot.store.temp_info(self.channel.id) or {}
+        owner_id = _int_or_none(info.get("owner_id"))
+        kicked: list[str] = []
+        skipped: list[str] = []
+        for user in select.values:
+            member = await _member_from_user(interaction, user)
+            if member is None:
+                continue
+            if member.id == owner_id:
+                skipped.append("No puedes expulsar al dueño.")
+                continue
+            if not any(current.id == member.id for current in self.channel.members):
+                skipped.append(f"{member.mention} no está en el canal.")
+                continue
+            try:
+                await member.move_to(None, reason=f"Expulsado por {interaction.user}")
+                kicked.append(member.mention)
+            except discord.HTTPException:
+                skipped.append(f"No pude expulsar a {member.mention}.")
+        message = (
+            "👢 Expulsados: " + ", ".join(kicked)
+            if kicked
+            else "No se expulsó a nadie."
+        )
+        if skipped:
+            message += "\n" + "\n".join(skipped)
+        await interaction.followup.send(message, ephemeral=True)
+
+
+class TransferView(discord.ui.View):
+    def __init__(self, bot: "TemporalVoiceBot", channel: discord.VoiceChannel) -> None:
+        super().__init__(timeout=120)
+        self.bot = bot
+        self.channel = channel
+
+    @discord.ui.select(
+        cls=discord.ui.UserSelect,
+        placeholder="👑 Elegir nuevo dueño",
+        min_values=1,
+        max_values=1,
+    )
+    async def transfer(
+        self, interaction: discord.Interaction, select: discord.ui.UserSelect
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+        info = self.bot.store.temp_info(self.channel.id) or {}
+        owner_id = _int_or_none(info.get("owner_id"))
+        member = await _member_from_user(interaction, select.values[0])
+        if member is None:
+            await interaction.followup.send(
+                "No encontré a ese miembro en el servidor.", ephemeral=True
+            )
+            return
+        if member.id == owner_id:
+            await interaction.followup.send(
+                "Esa persona ya es la dueña del canal.", ephemeral=True
+            )
+            return
+        if not any(current.id == member.id for current in self.channel.members):
+            await interaction.followup.send(
+                "Esa persona debe estar conectada al canal para ser dueña.",
+                ephemeral=True,
+            )
+            return
+        await self.bot.change_owner(
+            self.channel,
+            info,
+            member.id,
+            reason=f"Transferido por {interaction.user}",
+        )
+        await interaction.followup.send(
+            f"👑 Ahora {member.mention} es el dueño del canal.", ephemeral=True
+        )
+
+
+class UnblockView(discord.ui.View):
+    def __init__(self, bot: "TemporalVoiceBot", channel: discord.VoiceChannel) -> None:
+        super().__init__(timeout=120)
+        self.bot = bot
+        self.channel = channel
+
+    @discord.ui.select(
+        cls=discord.ui.UserSelect,
+        placeholder="🧹 Elegir a quién desbloquear",
+        min_values=1,
+        max_values=10,
+    )
+    async def unblock(
+        self, interaction: discord.Interaction, select: discord.ui.UserSelect
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+        info = self.bot.store.temp_info(self.channel.id) or {}
+        whitelist = set(_ids(info, "whitelist"))
+        blacklist = set(_ids(info, "blacklist"))
+        removed: list[str] = []
+        for user in select.values:
+            if user.id not in blacklist:
+                continue
+            blacklist.discard(user.id)
+            removed.append(f"<@{user.id}>")
+            target = await _member_from_id(interaction, user.id) or _member_target(
+                user.id
+            )
+            overwrite = WHITELIST_OVERWRITE if user.id in whitelist else None
+            try:
+                await self.channel.set_permissions(
+                    target, overwrite=overwrite, reason="Desbloqueado del canal"
+                )
+            except discord.HTTPException:
+                pass
+        if not removed:
+            await interaction.followup.send(
+                "Ninguno de los seleccionados estaba bloqueado.", ephemeral=True
+            )
+            return
+        self.bot.store.update_temp(
+            self.channel.id,
+            whitelist=sorted(whitelist),
+            blacklist=sorted(blacklist),
+        )
+        await self.bot.apply_overwrites(self.channel)
+        await self.bot.refresh_panel(self.channel)
+        await interaction.followup.send(
+            "✅ Desbloqueados: " + ", ".join(removed), ephemeral=True
+        )
+
+
+class WaitingMemberSelect(discord.ui.Select):
+    def __init__(
+        self,
+        bot: "TemporalVoiceBot",
+        channel: discord.VoiceChannel,
+        options: list[discord.SelectOption],
+    ) -> None:
+        super().__init__(
+            placeholder="⏳ Admitir desde la sala de espera",
+            min_values=1,
+            max_values=max(1, min(25, len(options))),
+            options=options,
+        )
+        self.bot = bot
+        self.channel = channel
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        admitted = await _admit_members(
+            self.bot,
+            self.channel,
+            [int(value) for value in self.values],
+            interaction,
+        )
+        if not admitted:
+            await interaction.followup.send(
+                "No se pudo admitir a nadie. Puede que ya no estén esperando.",
+                ephemeral=True,
+            )
+            return
+        await interaction.followup.send(
+            "✅ Admitidos: " + ", ".join(member.mention for member in admitted),
+            ephemeral=True,
+        )
+
+
+class WaitingRoomView(discord.ui.View):
+    def __init__(self, bot: "TemporalVoiceBot", channel: discord.VoiceChannel) -> None:
+        super().__init__(timeout=180)
+        self.bot = bot
+        self.channel = channel
+        waiting = bot.waiting_room(channel)
+        options = [
+            discord.SelectOption(
+                label=member.display_name[:100],
+                value=str(member.id),
+                description=f"@{member.name}"[:100],
+            )
+            for member in (waiting.members if waiting is not None else [])
+            if not member.bot
+        ][:25]
+        if options:
+            self.add_item(WaitingMemberSelect(bot, channel, options))
+
+    async def _admit_ids(
+        self, interaction: discord.Interaction, member_ids: list[int]
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+        if not member_ids:
+            await interaction.followup.send(
+                "No hay nadie esperando en este momento.", ephemeral=True
+            )
+            return
+        admitted = await _admit_members(
+            self.bot, self.channel, member_ids, interaction
+        )
+        if not admitted:
+            await interaction.followup.send(
+                "No se pudo admitir a nadie.", ephemeral=True
+            )
+            return
+        await interaction.followup.send(
+            "✅ Admitidos: " + ", ".join(member.mention for member in admitted),
+            ephemeral=True,
+        )
+
+    @discord.ui.button(
+        label="Admitir a todos", emoji="✅", style=discord.ButtonStyle.success
+    )
+    async def admit_all(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        waiting = self.bot.waiting_room(self.channel)
+        member_ids = (
+            [member.id for member in waiting.members if not member.bot]
+            if waiting is not None
+            else []
+        )
+        await self._admit_ids(interaction, member_ids)
+
+    @discord.ui.button(
+        label="Desactivar", emoji="🚫", style=discord.ButtonStyle.danger
+    )
+    async def disable(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+        info = self.bot.store.temp_info(self.channel.id) or {}
+        await self.bot.disable_waiting_room(self.channel, info)
+        try:
+            await interaction.edit_original_response(
+                content="⏳ Sala de espera desactivada.", view=None
+            )
+        except discord.HTTPException:
+            pass
+        self.stop()
