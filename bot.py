@@ -257,15 +257,22 @@ class TemporalVoiceBot(commands.Bot):
                 await waiting.delete(reason="Canal temporal eliminado")
             except discord.HTTPException:
                 pass
+        deleted = False
         try:
             await channel.delete(reason=reason)
+            deleted = True
         except discord.NotFound:
-            pass
+            deleted = True  # Ya no existe, considerar éxito
         except discord.HTTPException as exc:
             log.warning("No se pudo eliminar el canal %s: %s", channel.id, exc)
-            return
-        log.info("Canal temporal eliminado: %s (%s)", channel.name, channel.id)
-        await self.store.remove_temp(channel.id)
+            deleted = False
+        finally:
+            # Siempre limpiar state si el canal fue borrado o ya no existe
+            if deleted:
+                log.info("Canal temporal eliminado: %s (%s)", channel.name, channel.id)
+                await self.store.remove_temp(channel.id)
+            else:
+                log.error("Fallo eliminando canal %s, state NO removido", channel.id)
 
     def _schedule_delete(self, channel: discord.VoiceChannel) -> None:
         if channel.id in self._delete_tasks:
@@ -499,7 +506,15 @@ class TemporalVoiceBot(commands.Bot):
         try:
             message = await channel.fetch_message(message_id)
         except discord.NotFound:
+            # Mensaje borrado: reenviar panel nuevo
             await self.store.update_temp(channel.id, panel_message_id=None)
+            try:
+                panel = await channel.send(
+                    embed=self.panel_embed(channel), view=TempControlView(self)
+                )
+                await self.store.update_temp(channel.id, panel_message_id=panel.id)
+            except discord.HTTPException as exc:
+                log.warning("No se pudo reenviar panel en %s: %s", channel.id, exc)
             return
         except discord.HTTPException:
             return
@@ -509,6 +524,14 @@ class TemporalVoiceBot(commands.Bot):
             )
         except discord.HTTPException as exc:
             log.debug("No se pudo actualizar el panel de %s: %s", channel.id, exc)
+            # Si falla el edit, intentar reenviar
+            try:
+                panel = await channel.send(
+                    embed=self.panel_embed(channel), view=TempControlView(self)
+                )
+                await self.store.update_temp(channel.id, panel_message_id=panel.id)
+            except discord.HTTPException:
+                pass
 
     async def change_owner(
         self,
@@ -664,9 +687,66 @@ class TemporalVoiceBot(commands.Bot):
 
     def _cancel_delete(self, channel_id: int) -> None:
         task = self._delete_tasks.get(channel_id)
-        if task is not None and not task.done():
-            task.cancel()
+        if task is not None:
+            task.cancel()  # Cancelar siempre, da igual si está done o no
+        # Siempre remover del dict para evitar memory leaks
         self._delete_tasks.pop(channel_id, None)
+
+    async def _handle_owner_leave(
+        self,
+        channel: discord.VoiceChannel,
+        info: dict,
+        left_member: discord.Member,
+    ) -> None:
+        """Maneja la salida del owner: transfiere ownership o programa borrado."""
+        waiting = self.waiting_room(channel)
+        
+        # Buscar candidato a nuevo owner
+        new_owner: Optional[discord.Member] = None
+        
+        # Prioridad 1: Miembros en whitelist que estén en el canal
+        whitelist = set(_id_list(info, "whitelist"))
+        for member in channel.members:
+            if not member.bot and member.id in whitelist:
+                new_owner = member
+                break
+        
+        # Prioridad 2: Miembros en waiting room (si hay claim_allowed)
+        if new_owner is None and info.get("claim_allowed") and self.waiting_room(channel):
+            waiting = self.waiting_room(channel)
+            if waiting:
+                for member in waiting.members:
+                    if not member.bot:
+                        new_owner = member
+                        break
+        
+        # Prioridad 3: Cualquier miembro en el canal
+        if new_owner is None:
+            for member in channel.members:
+                if not member.bot:
+                    new_owner = member
+                    break
+        
+        if new_owner is not None:
+            # Transferir ownership
+            await self.change_owner(
+                channel,
+                self.store.temp_info(channel.id) or {},
+                new_owner.id,
+                reason=f"Owner anterior ({left_member}) salió del canal"
+            )
+            try:
+                await channel.send(f"👑 {new_owner.mention} es ahora el dueño del canal (owner anterior salió).")
+            except discord.HTTPException:
+                pass
+        else:
+            # No hay nadie más: si no hay waiting room activa, programa borrado
+            waiting = self.waiting_room(channel)
+            if waiting is None:
+                self._schedule_delete(channel)
+            else:
+                # Hay waiting room pero nadie en main: deixar waiting activa
+                pass
 
     async def _resolve_member(
         self, guild: discord.Guild, member
@@ -931,6 +1011,26 @@ class TemporalVoiceBot(commands.Bot):
                         except discord.HTTPException:
                             pass
 
+        # 3) NUEVO: Manejar salida de owner del canal temporal
+        if before.channel is not None and before.channel != after.channel:
+            # Verificar si salía de un canal temporal
+            temp: Optional[discord.VoiceChannel] = None
+            if self.store.temp_info(before.channel.id) is not None:
+                temp = before.channel
+            else:
+                temp, temp_info = self._find_temp_by_waiting_room(
+                    before.channel.guild, before.channel.id
+                )
+            
+            if temp is not None:
+                info = self.store.temp_info(temp.id) or {}
+                owner_id = _int_or_none(info.get("owner_id"))
+                
+                # Si el que sale es el owner
+                if owner_id == member.id:
+                    await self._handle_owner_leave(temp, info, member)
+
+        # 4) Programar borrado si canal quedó vacío
         if before.channel is not None and before.channel != after.channel:
             temp: Optional[discord.VoiceChannel] = None
             if self.store.temp_info(before.channel.id) is not None:

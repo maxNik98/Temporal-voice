@@ -278,14 +278,18 @@ class TempControlView(discord.ui.View):
                 "Este canal ya no está registrado como temporal.", ephemeral=True
             )
             return None
-        # Validar que el usuario está en el canal o en whitelist
-        if interaction.user not in channel.members:
-            whitelist = set(_id_list(info, "whitelist"))
-            if interaction.user.id not in whitelist:
-                await interaction.response.send_message(
-                    "No tienes acceso a este canal.", ephemeral=True
-                )
-                return None
+        # Permitir al owner usar el panel aunque no esté en el canal/whitelist
+        owner_id = _int_or_none(info.get("owner_id"))
+        is_owner = interaction.user.id == owner_id
+        if not is_owner:
+            # Validar que el usuario está en el canal o en whitelist
+            if interaction.user not in channel.members:
+                whitelist = set(_id_list(info, "whitelist"))
+                if interaction.user.id not in whitelist:
+                    await interaction.response.send_message(
+                        "No tienes acceso a este canal.", ephemeral=True
+                    )
+                    return None
         if not self.bot.can_manage(interaction, info):
             await interaction.response.send_message(
                 "Solo el dueño del canal (o un administrador) puede usar este botón.",
@@ -717,48 +721,24 @@ class RegionView(discord.ui.View):
         self.channel = channel
         info = bot.store.temp_info(channel.id) or {}
         current = str(info.get("region") or "automatic")
-        self.children[0].placeholder = f"Región actual: {REGION_LABELS.get(current, current)}"
+        
+        # Discord eliminó la selección manual de región; solo "Automática" funciona
+        self.add_item(discord.ui.Button(
+            label=f"Región: {REGION_LABELS.get(current, current)} (fija por Discord)",
+            style=discord.ButtonStyle.secondary,
+            disabled=True,
+            row=0,
+        ))
 
-    @discord.ui.select(
-        placeholder="Elige la región de voz (⚠️ Discord elimino selección manual; solo 'Automática' funciona)",
-        options=[
-            discord.SelectOption(label=label, value=value)
-            for value, label in REGION_LABELS.items()
-        ],
+    @discord.ui.button(
+        label="OK",
+        style=discord.ButtonStyle.primary,
+        row=1,
     )
-    async def region(
-        self, interaction: discord.Interaction, select: discord.ui.Select
-    ) -> None:
-        value = str(select.values[0])
-        await interaction.response.defer(ephemeral=True)
-        if value != "automatic":
-            await interaction.followup.send(
-                "⚠️ **Discord eliminó la selección manual de región de voz.**\n"
-                "Solo 'Automática' funciona actualmente. El bot ignora otras selecciones.",
-                ephemeral=True,
-            )
-            self.stop()
-            return
-        try:
-            await self.channel.edit(
-                rtc_region=None,
-                reason=f"Región cambiada a automática por {interaction.user}",
-            )
-        except discord.HTTPException as exc:
-            log.warning(
-                "No se pudo cambiar la región de %s: %s", self.channel.id, exc
-            )
-            await interaction.followup.send(
-                "No pude cambiar la región. Discord puede no admitir esta operación.",
-                ephemeral=True,
-            )
-            return
-        self.bot.store.update_temp(
-            self.channel.id, region=None
-        )
-        await self.bot.refresh_panel(self.channel)
-        await interaction.followup.send(
-            f"🌍 Región actualizada a **Automática**.",
+    async def ok(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_message(
+            "ℹ️ **Discord eliminó la selección manual de región de voz.**\n"
+            "Ahora Discord elige automáticamente la mejor región según la ubicación de los usuarios.",
             ephemeral=True,
         )
         self.stop()
@@ -1275,6 +1255,55 @@ class WaitingRoomView(discord.ui.View):
         if options:
             self.add_item(WaitingMemberSelect(bot, channel, options))
 
+class WaitingRoomView(discord.ui.View):
+    def __init__(self, bot: BotProtocol, channel: discord.VoiceChannel) -> None:
+        super().__init__(timeout=180)
+        self.bot = bot
+        self.channel = channel
+
+    def _build_options(self) -> list[discord.SelectOption]:
+        """Construye options frescas cada vez que se muestra el view."""
+        waiting = self.bot.waiting_room(self.channel)
+        if waiting is None:
+            return []
+        return [
+            discord.SelectOption(
+                label=member.display_name[:100],
+                value=str(member.id),
+                description=f"@{member.name}"[:100],
+            )
+            for member in waiting.members
+            if not member.bot
+        ][:25]
+
+    def _ensure_select(self) -> None:
+        """Asegura que el select existe con options actualizadas."""
+        # Remover select anterior si existe
+        for item in list(self.children):
+            if isinstance(item, WaitingMemberSelect):
+                self.remove_item(item)
+        # Añadir select nuevo con options frescas
+        options = self._build_options()
+        if options:
+            self.add_item(WaitingMemberSelect(self.bot, self.channel, options))
+
+    async def _refresh_and_respond(
+        self, interaction: discord.Interaction, ephemeral: bool = True
+    ) -> None:
+        """Refresca el view y responde/edita el mensaje."""
+        self._ensure_select()
+        if not self.children:
+            await interaction.response.send_message(
+                "No hay nadie esperando en este momento.", ephemeral=True
+            )
+            return
+        if interaction.response.is_done():
+            await interaction.edit_original_response(view=self)
+        else:
+            await interaction.response.send_message(
+                "⏳ Sala de espera:", view=self, ephemeral=True
+            )
+
     async def _admit_ids(
         self, interaction: discord.Interaction, member_ids: list[int]
     ) -> None:
@@ -1292,10 +1321,19 @@ class WaitingRoomView(discord.ui.View):
                 "No se pudo admitir a nadie.", ephemeral=True
             )
             return
-        await interaction.followup.send(
-            "✅ Admitidos: " + ", ".join(member.mention for member in admitted),
-            ephemeral=True,
-        )
+        # Refrescar view después de admitir
+        self._ensure_select()
+        if self.children:
+            await interaction.followup.send(
+                "✅ Admitidos: " + ", ".join(member.mention for member in admitted),
+                view=self,
+                ephemeral=True,
+            )
+        else:
+            await interaction.followup.send(
+                "✅ Admitidos: " + ", ".join(member.mention for member in admitted),
+                ephemeral=True,
+            )
 
     @discord.ui.button(
         label="Admitir a todos", emoji="✅", style=discord.ButtonStyle.success
@@ -1327,3 +1365,9 @@ class WaitingRoomView(discord.ui.View):
         except discord.HTTPException:
             pass
         self.stop()
+
+    # Sobrescribir on_timeout para limpiar
+    async def on_timeout(self) -> None:
+        for item in self.children:
+            item.disabled = True
+        # No hay mensaje para editar, el view expira silenciosamente

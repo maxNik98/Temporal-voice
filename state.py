@@ -87,6 +87,7 @@ class StateStore:
         if info is None:
             return
         allowed_keys = {
+            "owner_id",
             "whitelist",
             "blacklist",
             "locked",
