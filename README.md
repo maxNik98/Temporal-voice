@@ -41,7 +41,6 @@ También puedes generarlo en **OAuth2 → URL Generator** con los scopes `bot` y
 ## 2. Ejecutar en local
 
 ```sh
-git clone git@github.com:maxNik98/Temporal-voice.git
 cd Temporal-voice
 
 python3 -m venv .venv
@@ -72,22 +71,27 @@ python bot.py
 
 ## 3. Configurar el servidor
 
-1. Crea una categoría, por ejemplo **Canales temporales**.
-2. Dentro, crea un canal de voz, por ejemplo **➕ Crear canal**.
-3. Asegúrate de que el bot pueda ver y conectarse a ese canal.
-4. Ejecuta el comando:
+Solo tienes que invitar al bot y ejecutar:
 
 ```
-/setup hub:#➕ Crear canal categoria:#Canales temporales
+/setup
 ```
 
-5. Entra al canal hub: el bot creará tu canal temporal y moverá automáticamente.
+El bot crea automáticamente la categoría **Canales temporales** y el canal de voz **➕ Crear canal**. Después solo entra a ese canal y recibirás tu canal temporal.
+
+También puedes indicar tus propios canales:
+
+```
+/setup hub:#➕ Crear canal categoria:#Canales temporales plantilla:Sala de {usuario}
+```
+
+Todos los parámetros son opcionales.
 
 ### Comandos
 
 | Comando | Descripción |
 | --- | --- |
-| `/setup` | Configura el canal hub, la categoría y la plantilla de nombres. Solo administradores. |
+| `/setup` | Crea o configura automáticamente la categoría, el canal hub y la plantilla. Solo administradores. |
 | `/panel` | Vuelve a enviar el panel de control dentro de un canal temporal. |
 
 La plantilla por defecto es `🔊 {usuario}`. Puedes cambiarla en `/setup` con el parámetro `plantilla`, por ejemplo `Sala de {usuario}`.
@@ -96,7 +100,7 @@ La plantilla por defecto es `🔊 {usuario}`. Puedes cambiarla en `/setup` con e
 
 El bot necesita un proceso que se mantenga encendido (no sirve un hosting web estático). En el panel del hosting:
 
-- Conecta este repositorio de GitHub.
+- Sube los archivos del proyecto (o el ZIP) desde tu PC.
 - Comando de inicio: `python bot.py`.
 - Variable de entorno: `DISCORD_TOKEN`.
 - Opcionalmente `GUILD_ID`.
@@ -110,13 +114,10 @@ docker run -e DISCORD_TOKEN=tu_token temporal-voice
 
 ### Wispbyte
 
-Tu repo es público, así que Wispbyte puede leerlo sin token de GitHub:
-
 1. Crea una cuenta en [wispbyte.com/client](https://wispbyte.com/client).
 2. Crea un servidor y elige la imagen de **Python** (Python 3.12 o superior).
 3. Espera a que termine la instalación.
-4. Entra a **Files → GitHub** y conecta este repositorio:
-   `https://github.com/maxNik98/Temporal-voice`
+4. Entra a **Files**, sube `Temporal-voice-wispbyte.zip` y pulsa **Unarchive/Extract**. El ZIP ya excluye `.git`, `.env` y `.venv`; no subas esos archivos.
 5. En **Startup** configura:
    - **Startup command:** `python bot.py` (si falla, `python3 bot.py`)
    - **Additional Python Packages:** `discord.py python-dotenv` (si el panel no instala `requirements.txt` solo)

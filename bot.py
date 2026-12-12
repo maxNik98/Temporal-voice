@@ -81,18 +81,18 @@ class TemporalVoiceBot(commands.Bot):
     def _register_commands(self) -> None:
         @self.tree.command(
             name="setup",
-            description="Configura el canal que crea los canales de voz temporales.",
+            description="Crea o configura automáticamente los canales temporales.",
         )
         @app_commands.describe(
-            hub="Canal de voz que los usuarios tocan para crear su canal.",
-            categoria="Categoría donde se crearán los canales temporales.",
+            hub="Canal hub. Si lo omites, el bot lo crea automáticamente.",
+            categoria="Categoría de los canales. Si la omites, se usa la del hub o se crea una.",
             plantilla="Nombre de los canales. Usa {usuario} para el nombre del usuario.",
         )
         @app_commands.default_permissions(manage_guild=True)
         @app_commands.guild_only()
         async def setup_command(
             interaction: discord.Interaction,
-            hub: discord.VoiceChannel,
+            hub: Optional[discord.VoiceChannel] = None,
             categoria: Optional[discord.CategoryChannel] = None,
             plantilla: Optional[str] = None,
         ) -> None:
@@ -436,7 +436,7 @@ class TemporalVoiceBot(commands.Bot):
     async def _setup(
         self,
         interaction: discord.Interaction,
-        hub: discord.VoiceChannel,
+        hub: Optional[discord.VoiceChannel] = None,
         categoria: Optional[discord.CategoryChannel] = None,
         plantilla: Optional[str] = None,
     ) -> None:
@@ -453,7 +453,8 @@ class TemporalVoiceBot(commands.Bot):
             )
             return
 
-        me = interaction.guild.me
+        guild = interaction.guild
+        me = guild.me
         if me is None:
             await interaction.response.send_message(
                 "No pude obtener mis permisos en este servidor.", ephemeral=True
@@ -467,16 +468,22 @@ class TemporalVoiceBot(commands.Bot):
             missing.append("Gestionar roles")
         if not me.guild_permissions.move_members:
             missing.append("Mover miembros")
-        if not hub.permissions_for(me).view_channel:
-            missing.append(f"Ver el canal {hub.mention}")
-        if not hub.permissions_for(me).connect:
-            missing.append(f"Conectarse a {hub.mention}")
-        target_category = categoria or hub.category
+
+        if hub is not None:
+            if not hub.permissions_for(me).view_channel:
+                missing.append(f"Ver el canal {hub.mention}")
+            if not hub.permissions_for(me).connect:
+                missing.append(f"Conectarse a {hub.mention}")
+
+        target_category = categoria
+        if target_category is None and hub is not None:
+            target_category = hub.category
         if (
             isinstance(target_category, discord.CategoryChannel)
             and not target_category.permissions_for(me).manage_channels
         ):
             missing.append(f"Gestionar canales en {target_category.mention}")
+
         if missing:
             await interaction.response.send_message(
                 "Me faltan estos permisos:\n- " + "\n- ".join(missing),
@@ -484,9 +491,87 @@ class TemporalVoiceBot(commands.Bot):
             )
             return
 
+        # Crear canales puede tardar; diferimos para no superar los 3 segundos.
+        await interaction.response.defer(ephemeral=True, thinking=True)
+
+        created_category = False
+        created_hub = False
+
+        if target_category is None:
+            try:
+                target_category = await guild.create_category(
+                    name="Canales temporales",
+                    overwrites={
+                        guild.default_role: discord.PermissionOverwrite(
+                            view_channel=True, connect=True
+                        ),
+                        me: discord.PermissionOverwrite(
+                            view_channel=True,
+                            connect=True,
+                            manage_channels=True,
+                            manage_roles=True,
+                            move_members=True,
+                            send_messages=True,
+                            embed_links=True,
+                            read_message_history=True,
+                        ),
+                    },
+                    reason="Categoría para canales temporales",
+                )
+                created_category = True
+            except discord.HTTPException as exc:
+                log.error("No se pudo crear la categoría: %s", exc)
+                await interaction.followup.send(
+                    "No pude crear la categoría. Revisa que tenga el permiso "
+                    "**Gestionar canales**.",
+                    ephemeral=True,
+                )
+                return
+
+        if hub is None:
+            try:
+                hub = await guild.create_voice_channel(
+                    name="➕ Crear canal",
+                    category=target_category,
+                    overwrites={
+                        guild.default_role: discord.PermissionOverwrite(
+                            view_channel=True, connect=True
+                        ),
+                        me: discord.PermissionOverwrite(
+                            view_channel=True,
+                            connect=True,
+                            manage_channels=True,
+                            manage_roles=True,
+                            move_members=True,
+                            send_messages=True,
+                            embed_links=True,
+                            read_message_history=True,
+                        ),
+                    },
+                    reason="Canal hub para canales temporales",
+                )
+                created_hub = True
+            except discord.HTTPException as exc:
+                log.error("No se pudo crear el canal hub: %s", exc)
+                if created_category and isinstance(
+                    target_category, discord.CategoryChannel
+                ):
+                    try:
+                        await target_category.delete(
+                            reason="No se pudo crear el canal hub"
+                        )
+                    except discord.HTTPException:
+                        pass
+                await interaction.followup.send(
+                    "No pude crear el canal hub. Revisa que tenga el permiso "
+                    "**Gestionar canales**.",
+                    ephemeral=True,
+                )
+                return
+
         template = (plantilla or DEFAULT_TEMPLATE).strip()[:100] or DEFAULT_TEMPLATE
         self.store.set_guild_config(
-            interaction.guild.id,
+            guild.id,
             hub_channel_id=hub.id,
             category_id=target_category.id
             if isinstance(target_category, discord.CategoryChannel)
@@ -511,13 +596,28 @@ class TemporalVoiceBot(commands.Bot):
             inline=True,
         )
         embed.add_field(name="Plantilla", value=template, inline=False)
+
+        if created_hub or created_category:
+            created: list[str] = []
+            if created_category and isinstance(
+                target_category, discord.CategoryChannel
+            ):
+                created.append(f"Categoría {target_category.mention}")
+            if created_hub:
+                created.append(f"Canal hub {hub.mention}")
+            embed.add_field(
+                name="Creado automáticamente",
+                value="\n".join(created),
+                inline=False,
+            )
+
         embed.add_field(
             name="Siguiente paso",
             value="Entra al canal hub para probar. Usa `/panel` dentro de un "
             "canal temporal para volver a mostrar sus controles.",
             inline=False,
         )
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        await interaction.followup.send(embed=embed, ephemeral=True)
 
     async def _panel(self, interaction: discord.Interaction) -> None:
         channel = interaction.channel
