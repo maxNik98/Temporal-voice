@@ -1020,13 +1020,13 @@ class TemporalVoiceBot(commands.Bot):
         # Discord invalida la interacción si no se responde en 3 segundos.
         await interaction.response.defer(ephemeral=True, thinking=True)
 
+        guild = interaction.guild
         if interaction.user.id != guild.owner_id:
             await interaction.followup.send(
                 "Solo el **owner del servidor** puede usar este comando.", ephemeral=True
             )
             return
 
-        guild = interaction.guild
         me = guild.me
         if me is None:
             await interaction.followup.send(
