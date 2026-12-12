@@ -18,7 +18,7 @@ from constants import (
     WAITING_ROOM_PREFIX,
 )
 from state import StateStore
-from utils import _int_or_none, _member_target
+from utils import _int_or_none, _member_target, sanitize_channel_name
 from views import TempControlView
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -531,9 +531,23 @@ class TemporalVoiceBot(commands.Bot):
             )
             return None
 
+        # Transacción: aplicar overwrites ANTES de guardar state
+        fresh = {**info, "waiting_room_id": waiting.id}
+        try:
+            await self.apply_overwrites(channel, fresh)
+        except discord.HTTPException as exc:
+            log.warning(
+                "Fallo aplicando permisos tras crear waiting room %s: %s",
+                waiting.id, exc
+            )
+            # Rollback: borrar waiting room
+            try:
+                await waiting.delete(reason="Rollback: fallo permisos")
+            except discord.HTTPException:
+                pass
+            return None
+
         await self.store.update_temp(channel.id, waiting_room_id=waiting.id)
-        fresh = self.store.temp_info(channel.id) or {}
-        await self.apply_overwrites(channel, fresh)
         try:
             await waiting.send(
                 "⏳ Espera aquí. El dueño del canal te admitirá cuando esté listo."
@@ -656,9 +670,10 @@ class TemporalVoiceBot(commands.Bot):
                 category = None
 
             template = str(config.get("template") or DEFAULT_TEMPLATE)
-            name = template.replace("{usuario}", member.display_name)[:100].strip()
+            safe_name = sanitize_channel_name(member.display_name)
+            name = template.replace("{usuario}", safe_name)[:100].strip()
             if not name:
-                name = f"🔊 {member.display_name}"[:100]
+                name = f"🔊 {safe_name}"[:100]
 
             overwrites = {
                 guild.default_role: discord.PermissionOverwrite(
@@ -792,7 +807,10 @@ class TemporalVoiceBot(commands.Bot):
 
     @staticmethod
     def can_manage(interaction: discord.Interaction, info: dict) -> bool:
-        return interaction.user.id == _int_or_none(info.get("owner_id"))
+        if interaction.user.id == _int_or_none(info.get("owner_id")):
+            return True
+        perms = getattr(interaction.user, "guild_permissions", None)
+        return bool(perms and perms.manage_channels)
 
     # ------------------------------------------------------------------
     # Eventos

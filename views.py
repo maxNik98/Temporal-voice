@@ -258,12 +258,25 @@ class TempControlView(discord.ui.View):
                 "Este panel solo funciona en un canal de voz temporal.", ephemeral=True
             )
             return None
+        if interaction.guild is None or channel.guild.id != interaction.guild.id:
+            await interaction.response.send_message(
+                "Canal de otro servidor.", ephemeral=True
+            )
+            return None
         info = self.bot.store.temp_info(channel.id)
         if info is None:
             await interaction.response.send_message(
                 "Este canal ya no está registrado como temporal.", ephemeral=True
             )
             return None
+        # Validar que el usuario está en el canal o en whitelist
+        if interaction.user not in channel.members:
+            whitelist = set(_id_list(info, "whitelist"))
+            if interaction.user.id not in whitelist:
+                await interaction.response.send_message(
+                    "No tienes acceso a este canal.", ephemeral=True
+                )
+                return None
         if not self.bot.can_manage(interaction, info):
             await interaction.response.send_message(
                 "Solo el dueño del canal (o un administrador) puede usar este botón.",
@@ -698,7 +711,7 @@ class RegionView(discord.ui.View):
         self.children[0].placeholder = f"Región actual: {REGION_LABELS.get(current, current)}"
 
     @discord.ui.select(
-        placeholder="Elige la región de voz",
+        placeholder="Elige la región de voz (⚠️ Discord elimino selección manual; solo 'Automática' funciona)",
         options=[
             discord.SelectOption(label=label, value=value)
             for value, label in REGION_LABELS.items()
@@ -709,27 +722,34 @@ class RegionView(discord.ui.View):
     ) -> None:
         value = str(select.values[0])
         await interaction.response.defer(ephemeral=True)
+        if value != "automatic":
+            await interaction.followup.send(
+                "⚠️ **Discord eliminó la selección manual de región de voz.**\n"
+                "Solo 'Automática' funciona actualmente. El bot ignora otras selecciones.",
+                ephemeral=True,
+            )
+            self.stop()
+            return
         try:
             await self.channel.edit(
-                rtc_region=None if value == "automatic" else value,
-                reason=f"Región cambiada por {interaction.user}",
+                rtc_region=None,
+                reason=f"Región cambiada a automática por {interaction.user}",
             )
         except discord.HTTPException as exc:
             log.warning(
                 "No se pudo cambiar la región de %s: %s", self.channel.id, exc
             )
             await interaction.followup.send(
-                "No pude cambiar la región. Discord puede no admitir esa región "
-                "en este servidor.",
+                "No pude cambiar la región. Discord puede no admitir esta operación.",
                 ephemeral=True,
             )
             return
         self.bot.store.update_temp(
-            self.channel.id, region=None if value == "automatic" else value
+            self.channel.id, region=None
         )
         await self.bot.refresh_panel(self.channel)
         await interaction.followup.send(
-            f"🌍 Región actualizada a **{REGION_LABELS.get(value, value)}**.",
+            f"🌍 Región actualizada a **Automática**.",
             ephemeral=True,
         )
         self.stop()
@@ -977,34 +997,29 @@ class InviteView(discord.ui.View):
             if any(current.id == member.id for current in self.channel.members):
                 skipped.append(f"{member.mention} ya está dentro")
                 continue
-            invited.append(member)
-
-        if not invited:
-            await interaction.followup.send(
-                "No se invitó a nadie." + ("\n" + "\n".join(skipped) if skipped else ""),
-                ephemeral=True,
-            )
-            return
-
-        for member in invited:
+            # Intentar DM PRIMERO
             try:
                 await member.send(
                     f"📨 Te invitaron al canal de voz **{self.channel.name}** "
                     f"en **{self.channel.guild.name}**.\n{self.channel.jump_url}"
                 )
+                dm_sent = True
             except discord.HTTPException:
+                dm_sent = False
                 dm_failed.append(member.mention)
+            
+            # Solo dar acceso si DM enviado
+            if dm_sent:
+                invited.append(member)
 
-        if dm_failed and len(dm_failed) == len(invited):
-            message = "No se pudo enviar DM a nadie. Nadie fue invitado."
+        if not invited:
+            message = "No se invitó a nadie."
+            if dm_failed:
+                message += "\nDM falló para: " + ", ".join(dm_failed) + " (no se les dio acceso)."
+            if skipped:
+                message += "\n" + "\n".join(skipped)
             await interaction.followup.send(message, ephemeral=True)
             return
-
-        for member in invited:
-            if member.mention in dm_failed:
-                continue
-            whitelist.add(member.id)
-            blacklist.discard(member.id)
 
         self.bot.store.update_temp(
             self.channel.id,
