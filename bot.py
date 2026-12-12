@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -17,9 +18,76 @@ from constants import (
     REGION_LABELS,
     WAITING_ROOM_PREFIX,
 )
+from healthcheck import HealthCheckServer
+from interfaces import (
+    ChannelManager,
+    PermissionEngine,
+    StateRepository,
+    VoiceStateHandler,
+)
 from state import StateStore
 from utils import _int_or_none, _member_target, sanitize_channel_name
 from views import TempControlView
+
+
+class RateLimitBucket:
+    """Token bucket rate limiter per channel for Discord channel edits.
+
+    Discord's global rate limit for channel edits is ~50 requests per 5 seconds.
+    This bucket tracks requests per channel_id and enforces the limit with
+    exponential backoff when rate limited.
+    """
+
+    def __init__(self, max_requests: int = 50, per_seconds: float = 5.0) -> None:
+        self.max_requests = max_requests
+        self.per_seconds = per_seconds
+        self._buckets: dict[int, list[float]] = {}
+        self._locks: dict[int, asyncio.Lock] = {}
+        self._global_lock = asyncio.Lock()
+
+    def _get_lock(self, channel_id: int) -> asyncio.Lock:
+        lock = self._locks.get(channel_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[channel_id] = lock
+        return lock
+
+    def _cleanup_old_entries(self, channel_id: int, now: float) -> None:
+        """Remove timestamps older than the window."""
+        window_start = now - self.per_seconds
+        bucket = self._buckets.get(channel_id, [])
+        # Keep only entries within the window
+        self._buckets[channel_id] = [t for t in bucket if t > window_start]
+
+    async def acquire(self, channel_id: int) -> None:
+        """Acquire a token from the bucket, waiting if rate limited.
+
+        Uses exponential backoff when the bucket is full.
+        """
+        lock = self._get_lock(channel_id)
+        async with lock:
+            while True:
+                now = time.monotonic()
+                self._cleanup_old_entries(channel_id, now)
+                bucket = self._buckets.setdefault(channel_id, [])
+
+                if len(bucket) < self.max_requests:
+                    # Token available
+                    bucket.append(now)
+                    return
+
+                # Bucket full - calculate wait time until oldest entry expires
+                oldest = bucket[0]
+                wait_time = (oldest + self.per_seconds) - now
+                if wait_time <= 0:
+                    # Edge case: should have been cleaned up, retry
+                    continue
+
+                # Exponential backoff: wait a bit longer each time we're rate limited
+                # Cap at 2 seconds to avoid excessive delays
+                backoff = min(wait_time * 1.5, 2.0)
+                await asyncio.sleep(backoff)
+                # Loop will retry after sleep
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
@@ -60,7 +128,13 @@ def _id_list(info: Optional[dict], key: str) -> list[int]:
     return ids
 
 
-class TemporalVoiceBot(commands.Bot):
+class TemporalVoiceBot(
+    commands.Bot,
+    StateRepository,
+    PermissionEngine,
+    ChannelManager,
+    VoiceStateHandler,
+):
     def __init__(self) -> None:
         intents = discord.Intents.default()
         intents.voice_states = True
@@ -69,8 +143,12 @@ class TemporalVoiceBot(commands.Bot):
         self._delete_tasks: dict[int, asyncio.Task] = {}
         self._create_lock = asyncio.Lock()
         self._overwrite_locks: dict[int, asyncio.Lock] = {}
+        self._rate_limit_bucket = RateLimitBucket(max_requests=50, per_seconds=5.0)
+        self._healthcheck: HealthCheckServer | None = None
 
     async def close(self) -> None:
+        if self._healthcheck is not None:
+            await self._healthcheck.stop()
         tasks = list(self._delete_tasks.values())
         for task in tasks:
             task.cancel()
@@ -83,6 +161,10 @@ class TemporalVoiceBot(commands.Bot):
         self.tree.on_error = self._on_app_command_error
         self._register_commands()
         await self._sync_commands()
+        # Start healthcheck server after bot is ready
+        self._healthcheck = HealthCheckServer(bot=self, state_store=self.store)
+        await self._healthcheck.start()
+        log.info("Healthcheck server started on port %d", self._healthcheck.port)
 
     async def _sync_commands(self) -> None:
         guild_id = _int_or_none(os.getenv("GUILD_ID"))
@@ -350,6 +432,8 @@ class TemporalVoiceBot(commands.Bot):
                 send_messages=False,
             )
 
+        # Rate limit: acquire token before editing main channel
+        await self._rate_limit_bucket.acquire(channel.id)
         try:
             await channel.edit(
                 overwrites=overwrites,
@@ -404,6 +488,8 @@ class TemporalVoiceBot(commands.Bot):
                         send_messages=False,
                     )
                 )
+            # Rate limit: acquire token before editing waiting room (same bucket per channel)
+            await self._rate_limit_bucket.acquire(channel.id)
             try:
                 await waiting.edit(
                     overwrites=waiting_overwrites,

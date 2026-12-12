@@ -1,15 +1,24 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, Protocol
 
 import discord
 
 from constants import CHAT_LABELS, REGION_LABELS
+from interfaces import ChannelManager, PermissionEngine, StateRepository
 from utils import _int_or_none, _member_target
 
 if TYPE_CHECKING:
-    from bot import TemporalVoiceBot
+    from interfaces import (
+        ChannelManager,
+        PermissionEngine,
+        StateRepository,
+    )
+
+# Protocol union for views to depend on abstractions instead of concrete bot
+class BotProtocol(StateRepository, PermissionEngine, ChannelManager, Protocol):
+    """Composite protocol combining all bot interfaces needed by views."""
 
 log = logging.getLogger("temporal_voice.views")
 
@@ -62,7 +71,7 @@ async def _member_from_id(
 
 
 async def _admit_members(
-    bot: "TemporalVoiceBot",
+    bot: BotProtocol,
     channel: discord.VoiceChannel,
     member_ids: list[int],
     interaction: discord.Interaction,
@@ -116,7 +125,7 @@ class RenameModal(discord.ui.Modal, title="Renombrar canal"):
         placeholder="Ej: Sala de Max",
     )
 
-    def __init__(self, bot: "TemporalVoiceBot", channel: discord.VoiceChannel) -> None:
+    def __init__(self, bot: BotProtocol, channel: discord.VoiceChannel) -> None:
         super().__init__()
         self.bot = bot
         self.channel = channel
@@ -163,7 +172,7 @@ class LimitModal(discord.ui.Modal, title="Límite de usuarios"):
 
     def __init__(
         self,
-        bot: "TemporalVoiceBot",
+        bot: BotProtocol,
         channel: discord.VoiceChannel,
     ) -> None:
         super().__init__()
@@ -209,7 +218,7 @@ class LimitModal(discord.ui.Modal, title="Límite de usuarios"):
 
 
 class ConfirmDeleteView(discord.ui.View):
-    def __init__(self, bot: "TemporalVoiceBot", channel: discord.VoiceChannel) -> None:
+    def __init__(self, bot: BotProtocol, channel: discord.VoiceChannel) -> None:
         super().__init__(timeout=60)
         self.bot = bot
         self.channel = channel
@@ -245,7 +254,7 @@ class ConfirmDeleteView(discord.ui.View):
 class TempControlView(discord.ui.View):
     """Vista persistente con los controles del canal temporal."""
 
-    def __init__(self, bot: "TemporalVoiceBot") -> None:
+    def __init__(self, bot: BotProtocol) -> None:
         super().__init__(timeout=None)
         self.bot = bot
 
@@ -702,7 +711,7 @@ class TempControlView(discord.ui.View):
 
 
 class RegionView(discord.ui.View):
-    def __init__(self, bot: "TemporalVoiceBot", channel: discord.VoiceChannel) -> None:
+    def __init__(self, bot: BotProtocol, channel: discord.VoiceChannel) -> None:
         super().__init__(timeout=120)
         self.bot = bot
         self.channel = channel
@@ -756,7 +765,7 @@ class RegionView(discord.ui.View):
 
 
 class WhitelistView(discord.ui.View):
-    def __init__(self, bot: "TemporalVoiceBot", channel: discord.VoiceChannel) -> None:
+    def __init__(self, bot: BotProtocol, channel: discord.VoiceChannel) -> None:
         super().__init__(timeout=180)
         self.bot = bot
         self.channel = channel
@@ -864,7 +873,7 @@ class WhitelistView(discord.ui.View):
 
 
 class BlacklistView(discord.ui.View):
-    def __init__(self, bot: "TemporalVoiceBot", channel: discord.VoiceChannel) -> None:
+    def __init__(self, bot: BotProtocol, channel: discord.VoiceChannel) -> None:
         super().__init__(timeout=180)
         self.bot = bot
         self.channel = channel
@@ -967,7 +976,7 @@ class BlacklistView(discord.ui.View):
 
 
 class InviteView(discord.ui.View):
-    def __init__(self, bot: "TemporalVoiceBot", channel: discord.VoiceChannel) -> None:
+    def __init__(self, bot: BotProtocol, channel: discord.VoiceChannel) -> None:
         super().__init__(timeout=180)
         self.bot = bot
         self.channel = channel
@@ -1053,7 +1062,7 @@ class InviteView(discord.ui.View):
 
 
 class KickView(discord.ui.View):
-    def __init__(self, bot: "TemporalVoiceBot", channel: discord.VoiceChannel) -> None:
+    def __init__(self, bot: BotProtocol, channel: discord.VoiceChannel) -> None:
         super().__init__(timeout=120)
         self.bot = bot
         self.channel = channel
@@ -1098,7 +1107,7 @@ class KickView(discord.ui.View):
 
 
 class TransferView(discord.ui.View):
-    def __init__(self, bot: "TemporalVoiceBot", channel: discord.VoiceChannel) -> None:
+    def __init__(self, bot: BotProtocol, channel: discord.VoiceChannel) -> None:
         super().__init__(timeout=120)
         self.bot = bot
         self.channel = channel
@@ -1144,7 +1153,7 @@ class TransferView(discord.ui.View):
 
 
 class UnblockView(discord.ui.View):
-    def __init__(self, bot: "TemporalVoiceBot", channel: discord.VoiceChannel) -> None:
+    def __init__(self, bot: BotProtocol, channel: discord.VoiceChannel) -> None:
         super().__init__(timeout=120)
         self.bot = bot
         self.channel = channel
@@ -1198,7 +1207,7 @@ class UnblockView(discord.ui.View):
 class WaitingMemberSelect(discord.ui.Select):
     def __init__(
         self,
-        bot: "TemporalVoiceBot",
+        bot: BotProtocol,
         channel: discord.VoiceChannel,
         options: list[discord.SelectOption],
     ) -> None:
@@ -1249,7 +1258,7 @@ class WaitingMemberSelect(discord.ui.Select):
 
 
 class WaitingRoomView(discord.ui.View):
-    def __init__(self, bot: "TemporalVoiceBot", channel: discord.VoiceChannel) -> None:
+    def __init__(self, bot: BotProtocol, channel: discord.VoiceChannel) -> None:
         super().__init__(timeout=180)
         self.bot = bot
         self.channel = channel
