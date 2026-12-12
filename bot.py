@@ -127,13 +127,7 @@ def _id_list(info: Optional[dict], key: str) -> list[int]:
     return ids
 
 
-class TemporalVoiceBot(
-    commands.Bot,
-    StateRepository,
-    PermissionEngine,
-    ChannelManager,
-    VoiceStateHandler,
-):
+class TemporalVoiceBot(commands.Bot):
     def __init__(self) -> None:
         intents = discord.Intents.default()
         intents.voice_states = True
