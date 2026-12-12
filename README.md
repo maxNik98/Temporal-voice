@@ -21,10 +21,10 @@ Bot de Discord de **canales de voz temporales** estilo [tempvoice.xyz](https://t
 1. Entra al Developer Portal y crea una **New Application**.
 2. Ve a **Bot** y pulsa **Reset Token**. Copia el token (no lo compartas).
 3. No hace falta activar intents privilegiados: el bot solo usa `GUILD_VOICE_STATES`.
-4. Para invitar al bot, usa este enlace cambiando `TU_CLIENT_ID` por el **Application ID**:
+4. Para invitar al bot, usa este enlace:
 
 ```
-https://discord.com/oauth2/authorize?client_id=TU_CLIENT_ID&permissions=286346256&scope=bot%20applications.commands
+https://discord.com/oauth2/authorize?client_id=1581314166717943892&permissions=286346256&scope=bot%20applications.commands
 ```
 
 También puedes generarlo en **OAuth2 → URL Generator** con los scopes `bot` y `applications.commands`, y estos permisos:
