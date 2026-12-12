@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Optional
 import discord
 
 from constants import CHAT_LABELS, REGION_LABELS
+from utils import _int_or_none, _member_target
 
 if TYPE_CHECKING:
     from bot import TemporalVoiceBot
@@ -27,13 +28,6 @@ BLACKLIST_OVERWRITE = discord.PermissionOverwrite(
 )
 
 
-def _int_or_none(value) -> Optional[int]:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
-
-
 def _ids(info: Optional[dict], key: str) -> list[int]:
     raw = info.get(key) if info else None
     if not isinstance(raw, list):
@@ -44,11 +38,6 @@ def _ids(info: Optional[dict], key: str) -> list[int]:
         if parsed is not None:
             result.append(parsed)
     return result
-
-
-def _member_target(user_id: int) -> discord.Object:
-    """Objeto de usuario para overwrites aunque el miembro no esté en caché."""
-    return discord.Object(id=user_id, type=discord.Member)
 
 
 async def _member_from_user(
@@ -92,28 +81,30 @@ async def _admit_members(
         member = await _member_from_id(interaction, member_id)
         if member is None:
             continue
-        whitelist.add(member_id)
-        blacklist.discard(member_id)
-        candidates.append(member)
+        candidates.append((member_id, member))
 
-    if candidates:
-        bot.store.update_temp(
+    admitted: list[discord.Member] = []
+    admitted_ids: list[int] = []
+    for member_id, member in candidates:
+        try:
+            await member.move_to(channel, reason="Admitido desde la sala de espera")
+            admitted.append(member)
+            admitted_ids.append(member_id)
+        except discord.HTTPException:
+            pass
+
+    if admitted_ids:
+        for member_id in admitted_ids:
+            whitelist.add(member_id)
+            blacklist.discard(member_id)
+        await bot.store.update_temp(
             channel.id,
             whitelist=sorted(whitelist),
             blacklist=sorted(blacklist),
         )
-        # Primero damos permiso y luego movemos, para que Discord no rechace
-        # el movimiento de alguien que aún no podía entrar al canal.
         await bot.apply_overwrites(channel)
         await bot.refresh_panel(channel)
 
-    admitted: list[discord.Member] = []
-    for member in candidates:
-        try:
-            await member.move_to(channel, reason="Admitido desde la sala de espera")
-            admitted.append(member)
-        except discord.HTTPException:
-            pass
     return admitted
 
 
@@ -129,7 +120,7 @@ class RenameModal(discord.ui.Modal, title="Renombrar canal"):
         super().__init__()
         self.bot = bot
         self.channel = channel
-        self.name.default = channel.name
+        self.name.default = channel.name[:100]
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         info = self.bot.store.temp_info(self.channel.id) or {}
@@ -235,6 +226,8 @@ class ConfirmDeleteView(discord.ui.View):
             await interaction.edit_original_response(
                 content="🗑️ Canal eliminado.", view=None
             )
+            if interaction.message:
+                await interaction.message.edit(view=None)
         except discord.HTTPException:
             pass
         self.stop()
@@ -244,6 +237,8 @@ class ConfirmDeleteView(discord.ui.View):
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
         await interaction.response.edit_message(content="Cancelado.", view=None)
+        if interaction.message:
+            await interaction.message.edit(view=None)
         self.stop()
 
 
@@ -416,16 +411,6 @@ class TempControlView(discord.ui.View):
         channel, _ = resolved
         await interaction.response.defer(ephemeral=True)
         info = self.bot.store.temp_info(channel.id) or {}
-        waiting = self.bot.waiting_room(channel, info)
-        if waiting is not None:
-            await self.bot.disable_waiting_room(channel, info)
-            self.bot.store.update_temp(channel.id, locked=False)
-            await self.bot.apply_overwrites(channel)
-            await self.bot.refresh_panel(channel)
-            await interaction.followup.send(
-                "⏳ Sala de espera desactivada y canal abierto.", ephemeral=True
-            )
-            return
         new_locked = not self.bot.is_locked(channel, info)
         self.bot.store.update_temp(channel.id, locked=new_locked)
         await self.bot.apply_overwrites(channel)
@@ -992,8 +977,6 @@ class InviteView(discord.ui.View):
             if any(current.id == member.id for current in self.channel.members):
                 skipped.append(f"{member.mention} ya está dentro")
                 continue
-            whitelist.add(member.id)
-            blacklist.discard(member.id)
             invited.append(member)
 
         if not invited:
@@ -1002,6 +985,26 @@ class InviteView(discord.ui.View):
                 ephemeral=True,
             )
             return
+
+        for member in invited:
+            try:
+                await member.send(
+                    f"📨 Te invitaron al canal de voz **{self.channel.name}** "
+                    f"en **{self.channel.guild.name}**.\n{self.channel.jump_url}"
+                )
+            except discord.HTTPException:
+                dm_failed.append(member.mention)
+
+        if dm_failed and len(dm_failed) == len(invited):
+            message = "No se pudo enviar DM a nadie. Nadie fue invitado."
+            await interaction.followup.send(message, ephemeral=True)
+            return
+
+        for member in invited:
+            if member.mention in dm_failed:
+                continue
+            whitelist.add(member.id)
+            blacklist.discard(member.id)
 
         self.bot.store.update_temp(
             self.channel.id,
@@ -1012,6 +1015,8 @@ class InviteView(discord.ui.View):
         await self.bot.refresh_panel(self.channel)
 
         for member in invited:
+            if member.mention in dm_failed:
+                continue
             if waiting is not None and any(
                 current.id == member.id for current in waiting.members
             ):
@@ -1021,19 +1026,14 @@ class InviteView(discord.ui.View):
                     )
                 except discord.HTTPException:
                     pass
-            try:
-                await member.send(
-                    f"📨 Te invitaron al canal de voz **{self.channel.name}** "
-                    f"en **{self.channel.guild.name}**.\n{self.channel.jump_url}"
-                )
-            except discord.HTTPException:
-                dm_failed.append(member.mention)
 
-        message = "📨 Invitados: " + ", ".join(member.mention for member in invited)
+        message = "📨 Invitados: " + ", ".join(
+            member.mention for member in invited if member.mention not in dm_failed
+        )
         if skipped:
             message += "\n" + "\n".join(skipped)
         if dm_failed:
-            message += "\nNo pude enviar DM a " + ", ".join(dm_failed) + " (ya tienen acceso)."
+            message += "\nNo pude enviar DM a " + ", ".join(dm_failed) + " (no se les dio acceso)."
         await interaction.followup.send(message, ephemeral=True)
 
 
@@ -1198,16 +1198,33 @@ class WaitingMemberSelect(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True)
+        # Re-fetch waiting room to get current members (avoid stale options)
+        info = self.bot.store.temp_info(self.channel.id) or {}
+        waiting = self.bot.waiting_room(self.channel, info)
+        if waiting is None:
+            await interaction.followup.send(
+                "La sala de espera ya no existe.", ephemeral=True
+            )
+            return
+        current_member_ids = {m.id for m in waiting.members if not m.bot}
+        requested_ids = [int(value) for value in self.values]
+        # Filter to only those still in the waiting room
+        valid_ids = [mid for mid in requested_ids if mid in current_member_ids]
+        if not valid_ids:
+            await interaction.followup.send(
+                "Ninguno de los seleccionados sigue en la sala de espera.",
+                ephemeral=True,
+            )
+            return
         admitted = await _admit_members(
             self.bot,
             self.channel,
-            [int(value) for value in self.values],
+            valid_ids,
             interaction,
         )
         if not admitted:
             await interaction.followup.send(
-                "No se pudo admitir a nadie. Puede que ya no estén esperando.",
-                ephemeral=True,
+                "No se pudo admitir a nadie.", ephemeral=True
             )
             return
         await interaction.followup.send(

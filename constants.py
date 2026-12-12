@@ -9,6 +9,7 @@ CHAT_LABELS = {
     "closed": "Cerrado",
 }
 
+# Regiones estáticas; actualizar manualmente si Discord cambia regiones.
 REGION_LABELS = {
     "automatic": "Automática",
     "brazil": "Brasil",

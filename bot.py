@@ -18,6 +18,7 @@ from constants import (
     WAITING_ROOM_PREFIX,
 )
 from state import StateStore
+from utils import _int_or_none, _member_target
 from views import TempControlView
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -39,18 +40,12 @@ PERMISSIONS = discord.Permissions(
     move_members=True,
 )
 
+log_level = os.getenv("LOG_LEVEL", "INFO").upper()
 logging.basicConfig(
-    level=logging.INFO,
+    level=getattr(logging, log_level, logging.INFO),
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
 log = logging.getLogger("temporal_voice")
-
-
-def _int_or_none(value) -> Optional[int]:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
 
 
 def _id_list(info: Optional[dict], key: str) -> list[int]:
@@ -65,11 +60,6 @@ def _id_list(info: Optional[dict], key: str) -> list[int]:
     return ids
 
 
-def _member_target(user_id: int) -> discord.Object:
-    """Objeto de usuario para overwrites aunque el miembro no esté en caché."""
-    return discord.Object(id=user_id, type=discord.Member)
-
-
 class TemporalVoiceBot(commands.Bot):
     def __init__(self) -> None:
         intents = discord.Intents.default()
@@ -78,6 +68,14 @@ class TemporalVoiceBot(commands.Bot):
         self.store = StateStore(STATE_FILE)
         self._delete_tasks: dict[int, asyncio.Task] = {}
         self._create_lock = asyncio.Lock()
+
+    async def close(self) -> None:
+        tasks = list(self._delete_tasks.values())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await super().close()
 
     async def setup_hook(self) -> None:
         self.add_view(TempControlView(self))
@@ -112,6 +110,7 @@ class TemporalVoiceBot(commands.Bot):
         )
         @app_commands.default_permissions(manage_guild=True)
         @app_commands.guild_only()
+        @app_commands.check(lambda i: i.user.id == i.guild.owner_id)
         async def setup_command(
             interaction: discord.Interaction,
             hub: Optional[discord.VoiceChannel] = None,
@@ -131,6 +130,7 @@ class TemporalVoiceBot(commands.Bot):
     async def on_ready(self) -> None:
         if self.user is None:
             return
+        await self.wait_until_ready()
         log.info("Conectado como %s (%s)", self.user, self.user.id)
         await self.change_presence(
             activity=discord.Activity(
@@ -144,22 +144,25 @@ class TemporalVoiceBot(commands.Bot):
             scopes=("bot", "applications.commands"),
         )
         log.info("Enlace para invitar al bot: %s", invite)
+        await self.wait_until_ready()
         await self._reconcile_temp_channels()
 
     async def _reconcile_temp_channels(self) -> None:
         """Limpia canales temporales que quedaron vacíos tras un reinicio."""
         for guild in list(self.guilds):
+            if not guild.me.guild_permissions.manage_channels:
+                continue
             for channel_id in list(self.store.temp_ids_for_guild(guild.id)):
                 channel = guild.get_channel(channel_id)
                 if not isinstance(channel, discord.VoiceChannel):
-                    self.store.remove_temp(channel_id)
+                    await self.store.remove_temp(channel_id)
                     continue
                 info = self.store.temp_info(channel_id) or {}
                 if (
                     info.get("waiting_room_id")
                     and self.waiting_room(channel, info) is None
                 ):
-                    self.store.update_temp(channel_id, waiting_room_id=None)
+                    await self.store.update_temp(channel_id, waiting_room_id=None)
                 if self._temp_is_empty(channel):
                     await self.delete_channel(
                         channel, "Canal temporal vacío al iniciar el bot"
@@ -180,20 +183,20 @@ class TemporalVoiceBot(commands.Bot):
         waiting = self.waiting_room(channel, info)
         if waiting is not None:
             # Evita que el evento de borrado intente actualizar el canal principal.
-            self.store.update_temp(channel.id, waiting_room_id=None)
+            await self.store.update_temp(channel.id, waiting_room_id=None)
             try:
                 await waiting.delete(reason="Canal temporal eliminado")
             except discord.HTTPException:
                 pass
         try:
             await channel.delete(reason=reason)
-            log.info("Canal temporal eliminado: %s (%s)", channel.name, channel.id)
         except discord.NotFound:
             pass
         except discord.HTTPException as exc:
             log.warning("No se pudo eliminar el canal %s: %s", channel.id, exc)
-        finally:
-            self.store.remove_temp(channel.id)
+            return
+        log.info("Canal temporal eliminado: %s (%s)", channel.name, channel.id)
+        await self.store.remove_temp(channel.id)
 
     def _schedule_delete(self, channel: discord.VoiceChannel) -> None:
         if channel.id in self._delete_tasks:
@@ -204,10 +207,16 @@ class TemporalVoiceBot(commands.Bot):
                 await asyncio.sleep(DELETE_DELAY_SECONDS)
                 fresh = channel.guild.get_channel(channel.id)
                 if not isinstance(fresh, discord.VoiceChannel):
-                    self.store.remove_temp(channel.id)
+                    log.debug("Canal %s ya no existe, limpiando estado", channel.id)
+                    await self.store.remove_temp(channel.id)
+                    return
+                if not fresh.guild.me.guild_permissions.manage_channels:
+                    log.warning("Sin permiso manage_channels en %s, no se elimina %s", fresh.guild.id, fresh.id)
                     return
                 if self._temp_is_empty(fresh):
                     await self.delete_channel(fresh, "Canal temporal vacío")
+                else:
+                    log.debug("Canal %s no está vacío, se omite eliminación", fresh.id)
             finally:
                 self._delete_tasks.pop(channel.id, None)
 
@@ -286,8 +295,10 @@ class TemporalVoiceBot(commands.Bot):
             if getattr(key, "id", None) in managed_ids:
                 overwrites.pop(key)
 
+        # Cuando hay sala de espera, el canal principal no es visible para @everyone
+        main_view_channel = not locked and waiting is None
         overwrites[guild.default_role] = discord.PermissionOverwrite(
-            view_channel=not locked,
+            view_channel=main_view_channel,
             connect=not locked,
             send_messages=chat_mode == "open",
         )
@@ -404,7 +415,7 @@ class TemporalVoiceBot(commands.Bot):
         try:
             message = await channel.fetch_message(message_id)
         except discord.NotFound:
-            self.store.update_temp(channel.id, panel_message_id=None)
+            await self.store.update_temp(channel.id, panel_message_id=None)
             return
         except discord.HTTPException:
             return
@@ -456,7 +467,7 @@ class TemporalVoiceBot(commands.Bot):
             except discord.HTTPException:
                 pass
 
-        self.store.update_temp(
+        await self.store.update_temp(
             channel.id, owner_id=new_owner_id, claim_allowed=False
         )
         fresh = self.store.temp_info(channel.id) or {}
@@ -511,7 +522,7 @@ class TemporalVoiceBot(commands.Bot):
             )
             return None
 
-        self.store.update_temp(channel.id, waiting_room_id=waiting.id)
+        await self.store.update_temp(channel.id, waiting_room_id=waiting.id)
         fresh = self.store.temp_info(channel.id) or {}
         await self.apply_overwrites(channel, fresh)
         try:
@@ -529,13 +540,13 @@ class TemporalVoiceBot(commands.Bot):
         info = info if info is not None else self.store.temp_info(channel.id)
         waiting = self.waiting_room(channel, info)
         if waiting is not None:
-            self.store.update_temp(channel.id, waiting_room_id=None)
+            await self.store.update_temp(channel.id, waiting_room_id=None)
             try:
                 await waiting.delete(reason="Sala de espera desactivada")
             except discord.HTTPException:
                 pass
         else:
-            self.store.update_temp(channel.id, waiting_room_id=None)
+            await self.store.update_temp(channel.id, waiting_room_id=None)
         fresh = self.store.temp_info(channel.id) or {}
         await self.apply_overwrites(channel, fresh)
         await self.refresh_panel(channel)
@@ -558,7 +569,7 @@ class TemporalVoiceBot(commands.Bot):
 
     def _cancel_delete(self, channel_id: int) -> None:
         task = self._delete_tasks.get(channel_id)
-        if task is not None and task is not asyncio.current_task():
+        if task is not None and not task.done():
             task.cancel()
         self._delete_tasks.pop(channel_id, None)
 
@@ -575,7 +586,7 @@ class TemporalVoiceBot(commands.Bot):
         except discord.HTTPException:
             return None
 
-    def _find_owned_channel(
+    async def _find_owned_channel(
         self, guild: discord.Guild, owner_id: int
     ) -> Optional[discord.VoiceChannel]:
         found: Optional[discord.VoiceChannel] = None
@@ -593,7 +604,7 @@ class TemporalVoiceBot(commands.Bot):
             else:
                 stale.append(channel_id)
         for channel_id in stale:
-            self.store.remove_temp(channel_id)
+            await self.store.remove_temp(channel_id)
         return found
 
     async def _create_temp_channel(
@@ -605,7 +616,7 @@ class TemporalVoiceBot(commands.Bot):
             return
 
         async with self._create_lock:
-            existing = self._find_owned_channel(guild, member.id)
+            existing = await self._find_owned_channel(guild, member.id)
             if existing is not None:
                 self._cancel_delete(existing.id)
                 try:
@@ -679,7 +690,7 @@ class TemporalVoiceBot(commands.Bot):
                 log.error("No se pudo crear el canal temporal: %s", exc)
                 return
 
-            self.store.add_temp(channel.id, member.id, guild.id)
+            await self.store.add_temp(channel.id, member.id, guild.id)
             log.info(
                 "Canal temporal creado: %s (%s) para %s",
                 channel.name,
@@ -700,7 +711,7 @@ class TemporalVoiceBot(commands.Bot):
                 panel = await channel.send(
                     embed=self.panel_embed(channel), view=TempControlView(self)
                 )
-                self.store.update_temp(channel.id, panel_message_id=panel.id)
+                await self.store.update_temp(channel.id, panel_message_id=panel.id)
             except discord.HTTPException as exc:
                 log.warning(
                     "No se pudo enviar el panel en %s: %s", channel.id, exc
@@ -790,6 +801,22 @@ class TemporalVoiceBot(commands.Bot):
         if getattr(member, "bot", False):
             return
 
+        # 1) Detección unificada de "entró al hub" AL INICIO.
+        # Esto evita race conditions cuando el usuario se mueve del hub a su canal temporal.
+        # Solo dispara si: antes NO estaba en el hub Y después SÍ está en el hub.
+        if after.channel is not None and before.channel != after.channel:
+            config = self.store.guild_config(after.channel.guild.id)
+            hub_id = _int_or_none(config.get("hub_channel_id")) if config else None
+            before_hub = before.channel is not None and before.channel.id == hub_id
+            if hub_id is not None and after.channel.id == hub_id and not before_hub:
+                resolved = await self._resolve_member(after.channel.guild, member)
+                if resolved is not None:
+                    await self._create_temp_channel(resolved, after.channel)
+                    # IMPORTANTE: return temprano para no ejecutar el resto de lógica
+                    # con el estado previo (before.channel == hub).
+                    return
+
+        # 2) Resto de lógica: cancelar borrados, sala de espera, etc.
         if after.channel is not None:
             self._cancel_delete(after.channel.id)
             parent, parent_info = self._find_temp_by_waiting_room(
@@ -808,18 +835,6 @@ class TemporalVoiceBot(commands.Bot):
                         except discord.HTTPException:
                             pass
 
-            if before.channel != after.channel:
-                config = self.store.guild_config(after.channel.guild.id)
-                hub_id = (
-                    _int_or_none(config.get("hub_channel_id")) if config else None
-                )
-                if hub_id is not None and after.channel.id == hub_id:
-                    resolved = await self._resolve_member(
-                        after.channel.guild, member
-                    )
-                    if resolved is not None:
-                        await self._create_temp_channel(resolved, after.channel)
-
         if before.channel is not None and before.channel != after.channel:
             temp: Optional[discord.VoiceChannel] = None
             if self.store.temp_info(before.channel.id) is not None:
@@ -835,7 +850,7 @@ class TemporalVoiceBot(commands.Bot):
         self._cancel_delete(channel.id)
         info = self.store.temp_info(channel.id)
         if info is not None:
-            self.store.remove_temp(channel.id)
+            await self.store.remove_temp(channel.id)
             waiting = self.waiting_room(channel, info)
             if waiting is not None:
                 try:
@@ -845,7 +860,7 @@ class TemporalVoiceBot(commands.Bot):
         else:
             parent, _ = self._find_temp_by_waiting_room(channel.guild, channel.id)
             if parent is not None:
-                self.store.update_temp(parent.id, waiting_room_id=None)
+                await self.store.update_temp(parent.id, waiting_room_id=None)
                 await self.apply_overwrites(parent)
                 await self.refresh_panel(parent)
                 if self._temp_is_empty(parent):
@@ -853,11 +868,11 @@ class TemporalVoiceBot(commands.Bot):
 
         config = self.store.guild_config(channel.guild.id)
         if config is not None and _int_or_none(config.get("hub_channel_id")) == channel.id:
-            self.store.clear_guild_config(channel.guild.id)
+            await self.store.clear_guild_config(channel.guild.id)
             log.info("El canal hub fue eliminado; configuración borrada.")
 
     async def on_guild_remove(self, guild: discord.Guild) -> None:
-        self.store.clear_guild(guild.id)
+        await self.store.clear_guild(guild.id)
         log.info("El bot salió del servidor %s; datos borrados.", guild.id)
 
     async def _on_app_command_error(
@@ -1029,7 +1044,7 @@ class TemporalVoiceBot(commands.Bot):
                 return
 
         template = (plantilla or DEFAULT_TEMPLATE).strip()[:100] or DEFAULT_TEMPLATE
-        self.store.set_guild_config(
+        await self.store.set_guild_config(
             guild.id,
             hub_channel_id=hub.id,
             category_id=target_category.id
@@ -1105,7 +1120,7 @@ class TemporalVoiceBot(commands.Bot):
             message = await interaction.original_response()
         except discord.HTTPException:
             return
-        self.store.update_temp(channel.id, panel_message_id=message.id)
+        await self.store.update_temp(channel.id, panel_message_id=message.id)
 
 
 def main() -> None:
@@ -1116,7 +1131,7 @@ def main() -> None:
             "de entorno del hosting."
         )
     bot = TemporalVoiceBot()
-    bot.run(token, log_handler=None)
+    bot.run(token)
 
 
 if __name__ == "__main__":
