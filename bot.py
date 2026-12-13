@@ -267,12 +267,12 @@ class TemporalVoiceBot(commands.Bot):
             log.warning("No se pudo eliminar el canal %s: %s", channel.id, exc)
             deleted = False
         finally:
-            # Siempre limpiar state si el canal fue borrado o ya no existe
+            # Siempre limpiar state - si falló por permisos, igual limpiar para evitar canales huérfanos
             if deleted:
                 log.info("Canal temporal eliminado: %s (%s)", channel.name, channel.id)
-                await self.store.remove_temp(channel.id)
             else:
-                log.error("Fallo eliminando canal %s, state NO removido", channel.id)
+                log.warning("No se pudo eliminar canal %s (permisos), limpiando state anyway", channel.id)
+            await self.store.remove_temp(channel.id)
 
     def _schedule_delete(self, channel: discord.VoiceChannel) -> None:
         if channel.id in self._delete_tasks:
@@ -668,8 +668,6 @@ class TemporalVoiceBot(commands.Bot):
         fresh = self.store.temp_info(channel.id) or {}
         await self.apply_overwrites(channel, fresh)
         await self.refresh_panel(channel)
-        if self._temp_is_empty(channel):
-            self._schedule_delete(channel)
 
     async def rename_waiting_room(
         self, channel: discord.VoiceChannel, name: str
@@ -740,13 +738,11 @@ class TemporalVoiceBot(commands.Bot):
             except discord.HTTPException:
                 pass
         else:
-            # No hay nadie más: si no hay waiting room activa, programa borrado
+            # No hay nadie más: desactivar waiting room si existe y programar borrado
             waiting = self.waiting_room(channel)
-            if waiting is None:
-                self._schedule_delete(channel)
-            else:
-                # Hay waiting room pero nadie en main: deixar waiting activa
-                pass
+            if waiting is not None:
+                await self.disable_waiting_room(channel, info)
+            self._schedule_delete(channel)
 
     async def _resolve_member(
         self, guild: discord.Guild, member

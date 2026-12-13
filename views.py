@@ -331,27 +331,6 @@ class TempControlView(discord.ui.View):
         await interaction.response.send_modal(LimitModal(self.bot, channel))
 
     @discord.ui.button(
-        label="Región",
-        emoji="🌍",
-        style=discord.ButtonStyle.secondary,
-        custom_id="tv:region",
-        row=0,
-    )
-    async def region(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> None:
-        resolved = await self._resolve(interaction)
-        if resolved is None:
-            return
-        channel, _ = resolved
-        await interaction.response.send_message(
-            "Elige la región de voz del canal. **Automática** deja que Discord "
-            "elija la mejor.",
-            view=RegionView(self.bot, channel),
-            ephemeral=True,
-        )
-
-    @discord.ui.button(
         label="Chat",
         emoji="💬",
         style=discord.ButtonStyle.secondary,
@@ -367,7 +346,8 @@ class TempControlView(discord.ui.View):
         channel, _ = resolved
         info = self.bot.store.temp_info(channel.id) or {}
         current = str(info.get("chat_mode") or "open")
-        order = ["open", "whitelist", "closed"]
+        # Solo open y closed (sin whitelist-only)
+        order = ["open", "closed"]
         try:
             index = order.index(current)
         except ValueError:
@@ -375,7 +355,7 @@ class TempControlView(discord.ui.View):
         new_mode = order[(index + 1) % len(order)]
 
         await interaction.response.defer(ephemeral=True)
-        self.bot.store.update_temp(channel.id, chat_mode=new_mode)
+        await self.bot.store.update_temp(channel.id, chat_mode=new_mode)
         await self.bot.apply_overwrites(channel)
         await self.bot.refresh_panel(channel)
         await interaction.followup.send(
@@ -438,7 +418,7 @@ class TempControlView(discord.ui.View):
         await interaction.response.defer(ephemeral=True)
         info = self.bot.store.temp_info(channel.id) or {}
         new_locked = not self.bot.is_locked(channel, info)
-        self.bot.store.update_temp(channel.id, locked=new_locked)
+        await self.bot.store.update_temp(channel.id, locked=new_locked)
         await self.bot.apply_overwrites(channel)
         await self.bot.refresh_panel(channel)
         await interaction.followup.send(

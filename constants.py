@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-DEFAULT_TEMPLATE = "🔊 {usuario}"
+DEFAULT_TEMPLATE = "{usuario} VCs"
 WAITING_ROOM_PREFIX = "⏳ Espera · "
 
 CHAT_LABELS = {
     "open": "Abierto",
-    "whitelist": "Solo whitelist",
     "closed": "Cerrado",
 }
 

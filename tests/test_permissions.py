@@ -401,7 +401,7 @@ class TestLockedUnlockedWaitingRoomStates:
 class TestWhitelistBlacklistChatModeCombinations:
     """Test whitelist/blacklist/chat_mode combinations."""
 
-    @pytest.mark.parametrize("chat_mode", ["open", "whitelist", "closed"])
+    @pytest.mark.parametrize("chat_mode", ["open", "closed"])
     async def test_chat_mode_open_whitelist_can_send(
         self, mock_guild: MagicMock, mock_channel: MagicMock,
         sample_temp_info: dict, chat_mode: str
@@ -428,7 +428,7 @@ class TestWhitelistBlacklistChatModeCombinations:
                 else:
                     assert value.send_messages is True
 
-    @pytest.mark.parametrize("chat_mode", ["open", "whitelist", "closed"])
+    @pytest.mark.parametrize("chat_mode", ["open", "closed"])
     async def test_chat_mode_everyone_can_send(
         self, mock_guild: MagicMock, mock_channel: MagicMock,
         sample_temp_info: dict, chat_mode: str
@@ -458,7 +458,7 @@ class TestWhitelistBlacklistChatModeCombinations:
         sample_temp_info: dict
     ) -> None:
         """Test blacklisted users are always blocked regardless of chat_mode."""
-        for chat_mode in ["open", "whitelist", "closed"]:
+        for chat_mode in ["open", "closed"]:
             bot = create_test_bot_with_apply_overwrites()
             info = {**sample_temp_info, "locked": False, "chat_mode": chat_mode, "waiting_room_id": None}
             bot.store.temp_info = MagicMock(return_value=info)
